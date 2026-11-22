@@ -1,0 +1,15 @@
+{
+  "name": "Бюджет — личные финансы",
+  "short_name": "Бюджет",
+  "description": "Личный финансовый трекер: доходы, кредитки, вклады, инвестиции, налоги",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#10151a",
+  "theme_color": "#10151a",
+  "lang": "ru",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}
