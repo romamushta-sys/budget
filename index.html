@@ -12,66 +12,36 @@
 <link rel="apple-touch-icon" href="./icon.svg" />
 <style>
   html, body { margin: 0; padding: 0; background: #10151a; }
-  #ft-boot { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    color: #8b98a3; font-family: -apple-system, Segoe UI, sans-serif; font-size: 13px; }
-  #ft-error { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
-    color: #e2b6b0; background: #1a1013; font-family: -apple-system, Segoe UI, sans-serif; font-size: 13px;
-    padding: 40px; text-align: center; white-space: pre-line; }
+  #ft-boot { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #8b98a3; font-family: -apple-system, Segoe UI, sans-serif; font-size: 13px; }
+  #ft-error { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; color: #e2b6b0; background: #1a1013; font-family: -apple-system, Segoe UI, sans-serif; font-size: 13px; padding: 40px; text-align: center; white-space: pre-line; }
 </style>
 </head>
 <body>
 <div id="root"><div id="ft-boot">Загрузка приложения…</div></div>
 <div id="ft-error"></div>
-
 <script>
-  // Локальное хранилище (аналог window.storage из среды Claude), на базе localStorage браузера.
   window.storage = {
-    get: async (key) => {
-      const v = localStorage.getItem(key);
-      return v === null ? null : { key, value: v };
-    },
-    set: async (key, value) => {
-      localStorage.setItem(key, value);
-      return { key, value };
-    },
-    delete: async (key) => {
-      const existed = localStorage.getItem(key) !== null;
-      localStorage.removeItem(key);
-      return existed ? { key, deleted: true } : null;
-    },
-    list: async (prefix) => {
-      const keys = Object.keys(localStorage).filter((k) => !prefix || k.startsWith(prefix));
-      return { keys };
-    },
+    get: async (key) => { const v = localStorage.getItem(key); return v === null ? null : { key, value: v }; },
+    set: async (key, value) => { localStorage.setItem(key, value); return { key, value }; },
+    delete: async (key) => { const e = localStorage.getItem(key) !== null; localStorage.removeItem(key); return e ? { key, deleted: true } : null; },
+    list: async (prefix) => ({ keys: Object.keys(localStorage).filter((k) => !prefix || k.startsWith(prefix)) }),
   };
-  window.addEventListener("error", (e) => {
+  window.addEventListener("error", () => {
     const el = document.getElementById("ft-error");
-    if (el) {
-      el.style.display = "flex";
-      el.textContent = "Не удалось загрузить приложение.\n\nПохоже, нет доступа к интернету (нужен один раз при первом запуске, чтобы подгрузить React и графики), либо файл открыт способом, который блокирует браузерные модули.\n\nПопробуйте открыть index.html через локальный сервер (см. README) вместо двойного клика.";
-    }
+    if (el) { el.style.display = "flex"; el.textContent = "Не удалось загрузить приложение.\n\nВозможные причины: нет интернета при первом запуске (подгружаются библиотеки) или файл открыт двойным кликом. Откройте страницу по адресу сайта (GitHub Pages) или через локальный сервер — см. README."; }
   });
-  if ("serviceWorker" in navigator) {
-    window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js").catch(() => {});
-    });
-  }
+  if ("serviceWorker" in navigator) window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
 </script>
-
 <script type="importmap">
-{
-  "imports": {
-    "react": "https://esm.sh/react@18.3.1",
-    "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
-    "recharts": "https://esm.sh/recharts@2.12.7?deps=react@18.3.1,react-dom@18.3.1",
-    "lucide-react": "https://esm.sh/lucide-react@0.383.0?deps=react@18.3.1",
-    "xlsx": "https://esm.sh/xlsx@0.18.5"
-  }
-}
+{ "imports": {
+  "react": "https://esm.sh/react@18.3.1",
+  "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+  "recharts": "https://esm.sh/recharts@2.12.7?deps=react@18.3.1,react-dom@18.3.1",
+  "lucide-react": "https://esm.sh/lucide-react@0.383.0?deps=react@18.3.1",
+  "xlsx": "https://esm.sh/xlsx@0.18.5"
+} }
 </script>
-
 <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
-
 <script type="text/babel" data-type="module" data-presets="react">
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
@@ -81,11 +51,14 @@ import {
 } from "recharts";
 import {
   LayoutDashboard, Wallet, CreditCard, PiggyBank, TrendingUp, Settings,
-  Plus, Trash2, ChevronRight, Menu, X, ArrowUpRight, ArrowDownRight,
-  AlertCircle, Landmark, Activity, Download, Upload, Palette, FileSpreadsheet,
-  Pencil, Check, Target, Archive, Lock, ChevronLeft, Unlock,
-  Users, Printer, Gauge, CheckCircle2, Circle, Undo2, Search, Calculator, Clock, Zap, RefreshCw, Layers, ShieldCheck, Info,
-  Calendar, BarChart3, Minus, Percent, ClipboardList, Bell, History, Scale, Tag, PieChart as PieChartIcon, HeartPulse, AlertTriangle, Keyboard, Smartphone
+  Plus, Trash2, ChevronRight, Menu, X, ArrowUpRight,
+  ArrowDownRight, AlertCircle, Landmark, Activity, Download, Upload,
+  Palette, FileSpreadsheet, Pencil, Check, Target, Archive,
+  Lock, ChevronLeft, Unlock, Users, Printer, Gauge,
+  CheckCircle2, Circle, Undo2, Search, Calculator, Clock,
+  Zap, RefreshCw, Layers, ShieldCheck, Calendar, BarChart3,
+  Percent, ClipboardList, Bell, History, Scale, Tag,
+  AlertTriangle
 } from "lucide-react";
 
 /* ---------------------------------------------------------------------- */
@@ -103,6 +76,7 @@ const THEMES = [
 ];
 
 const DEFAULT_DATA = {
+  schemaVersion: 2,
   year: new Date().getFullYear(),
   incomeTx: [],
   cardTx: [],
@@ -138,6 +112,7 @@ const DEFAULT_DATA = {
     targetAllocation: {},
     taxRate: 13,
     dividendsAreNet: true,
+    incomeCutoffDay: 10,
     theme: "ink",
   },
 };
@@ -150,6 +125,7 @@ function migrateData(parsed) {
   }
   const defaultDepositId = merged.deposits[0].id;
   merged.depositTx = (merged.depositTx || []).map((tx) => (tx.depositId ? tx : { ...tx, depositId: defaultDepositId }));
+  merged.schemaVersion = 2;
   return merged;
 }
 
@@ -169,37 +145,34 @@ function fmtPct(n) {
   const v = Number(n) || 0;
   return (v * 100).toLocaleString("ru-RU", { maximumFractionDigits: 0 }) + "%";
 }
+let INCOME_CUTOFF_DAY = 10; // доходы до этого числа месяца (не включая его) относятся к предыдущему месяцу
+function pad2(n) { return String(n).padStart(2, "0"); }
+function parseYMD(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s || "");
+  return m ? { y: +m[1], m: +m[2] - 1, d: +m[3] } : null;
+}
+function parseLocalDate(s) {
+  const p = parseYMD(s);
+  return p ? new Date(p.y, p.m, p.d) : new Date(NaN);
+}
 function monthIndex(dateStr) {
-  if (!dateStr) return null;
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return null;
-  return d.getMonth();
+  const p = parseYMD(dateStr);
+  return p ? p.m : null;
 }
 function txYear(dateStr) {
-  if (!dateStr) return null;
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return null;
-  return d.getFullYear();
+  const p = parseYMD(dateStr);
+  return p ? p.y : null;
 }
 function incomeMonthIndex(dateStr) {
-  // Поступления до 10-го числа включительно относятся к прошлому отчётному месяцу.
-  if (!dateStr) return null;
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return null;
-  let mi = d.getMonth();
-  if (d.getDate() < 10) {
-    mi = mi === 0 ? 11 : mi - 1;
-  }
-  return mi;
+  const p = incomeEffectivePeriod(dateStr);
+  return p ? p.month : null;
 }
 function incomeEffectivePeriod(dateStr) {
-  // Как incomeMonthIndex, но с корректным переносом года при сдвиге на декабрь.
-  if (!dateStr) return null;
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return null;
-  let month = d.getMonth();
-  let year = d.getFullYear();
-  if (d.getDate() < 10) {
+  const p = parseYMD(dateStr);
+  if (!p) return null;
+  let month = p.m;
+  let year = p.y;
+  if (INCOME_CUTOFF_DAY > 1 && p.d < INCOME_CUTOFF_DAY) {
     if (month === 0) { month = 11; year -= 1; } else { month -= 1; }
   }
   return { year, month };
@@ -208,26 +181,36 @@ function nextId(arr) {
   return arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
 }
 function todayStr() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+function addDaysStr(dateStr, n) {
+  const p = parseYMD(dateStr);
+  const d = new Date(p.y, p.m, p.d + n);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
 /* -- bulk-paste import helpers -- */
 function parseFlexibleDate(str) {
   str = (str || "").trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-  const m = str.match(/^(\d{1,2})[.\/](\d{1,2})[.\/](\d{2,4})$/);
-  if (m) {
-    let [, d, mo, y] = m;
-    if (y.length === 2) y = "20" + y;
-    return `${y}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`;
-  }
-  return null;
+  let y, mo, d, m;
+  if ((m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str))) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else if ((m = /^(\d{1,2})[.\/](\d{1,2})[.\/](\d{2,4})$/.exec(str))) { d = +m[1]; mo = +m[2]; y = +m[3]; if (m[3].length === 2) y += 2000; }
+  else return null;
+  if (mo < 1 || mo > 12 || d < 1) return null;
+  if (d > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return null;
+  return `${y}-${pad2(mo)}-${pad2(d)}`;
 }
 function parseFlexibleAmount(str) {
-  const cleaned = (str || "").replace(/[^\d,.\-]/g, "").replace(",", ".");
-  if (!cleaned) return null;
-  const n = parseFloat(cleaned);
-  return isNaN(n) ? null : n;
+  let s = (str || "").trim().replace(/[\u2212\u2012\u2013\u2014]/g, "-");
+  const negative = /^\(.*\)$/.test(s);
+  s = s.replace(/[^\d,.\-]/g, "");
+  if (!s) return null;
+  if (s.includes(",") && s.includes(".")) s = s.replace(/\./g, "").replace(",", ".");
+  else s = s.replace(",", ".");
+  const n = parseFloat(s);
+  if (isNaN(n)) return null;
+  return negative ? -Math.abs(n) : n;
 }
 function splitBulkLine(line) {
   for (const sep of ["\t", ";", ","]) {
@@ -321,6 +304,14 @@ function exportToExcel(data) {
       };
     });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(holdingsRows), "Мои бумаги");
+
+  const debtRows = data.personalDebts.map((x) => ({
+    "Кто": x.person, "Направление": x.direction === "owed_to_me" ? "Мне должны" : "Я должен", "Сумма": x.amount,
+    "Дата": x.date, "Вернуть до": x.dueDate || "", "Погашено": x.settled ? "да" : "нет", "Комментарий": x.comment || "",
+  }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(debtRows), "Личные долги");
+  const snapRows = [...data.portfolioSnapshots].sort((a, b) => (a.date < b.date ? -1 : 1)).map((x) => ({ "Дата": x.date, "Стоимость портфеля": x.value }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(snapRows), "История портфеля");
 
   XLSX.writeFile(wb, `Бюджет_${data.year}.xlsx`);
 }
@@ -439,12 +430,20 @@ function EditableName({ value, onSave }) {
 /*  App                                                                      */
 /* ---------------------------------------------------------------------- */
 
+const NAV_GROUPS = [
+  { id: "overview", label: "Обзор", items: ["dashboard", "analytics", "yearsummary"] },
+  { id: "money", label: "Деньги", items: ["income", "cards", "deposit", "debts"] },
+  { id: "invest", label: "Инвестиции", items: ["invest", "payments", "stockanalysis", "taxes"] },
+  { id: "system", label: "", items: ["settings"] },
+];
+
 function FinanceApp() {
   const [data, setData] = useState(DEFAULT_DATA);
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState("dashboard");
   const [navOpen, setNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState({});
   const [saveState, setSaveState] = useState("idle"); // idle | saving | saved | error
 
   /* -- load once -- */
@@ -481,29 +480,54 @@ function FinanceApp() {
     return () => clearTimeout(t);
   }, [data, loaded]);
 
-  const update = useCallback((fn) => setData((prev) => fn(structuredClone(prev))), []);
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  INCOME_CUTOFF_DAY = Number(data.settings.incomeCutoffDay ?? 10);
+  const historyRef = useRef([]);
+  const lastPushRef = useRef(0);
+  const [historyLen, setHistoryLen] = useState(0);
+  const update = useCallback((fn) => {
+    const now = Date.now();
+    if (now - lastPushRef.current > 800) { // серия быстрых правок = один шаг отмены
+      historyRef.current.push(dataRef.current);
+      if (historyRef.current.length > 30) historyRef.current.shift();
+      setHistoryLen(historyRef.current.length);
+    }
+    lastPushRef.current = now;
+    setData((prev) => fn(structuredClone(prev)));
+  }, []);
+  const undoLast = useCallback(() => {
+    const prev = historyRef.current.pop();
+    if (!prev) return;
+    lastPushRef.current = 0;
+    setHistoryLen(historyRef.current.length);
+    setData(prev);
+  }, []);
 
-  /* -- keyboard shortcuts -- */
+  /* -- keyboard shortcuts (по коду клавиши — работают и в русской раскладке) -- */
   useEffect(() => {
     const handler = (e) => {
       const tag = document.activeElement?.tagName;
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
-      if (e.key === "Escape") {
-        if (searchOpen) setSearchOpen(false);
+      if (e.key === "Escape") { if (searchOpen) setSearchOpen(false); return; }
+      if ((e.ctrlKey || e.metaKey) && e.code === "KeyZ" && !e.shiftKey) {
+        if (typing) return;
+        e.preventDefault();
+        undoLast();
         return;
       }
-      if (typing) return;
-      if (e.key === "/") {
+      if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === "Slash" || e.key === "/") {
         e.preventDefault();
         setSearchOpen(true);
-      } else if (e.key.toLowerCase() === "n") {
+      } else if (e.code === "KeyN") {
         const firstField = document.querySelector(".ft-content .ft-form-row input, .ft-content .ft-form-row select");
         if (firstField) { e.preventDefault(); firstField.focus(); }
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [searchOpen]);
+  }, [searchOpen, undoLast]);
 
   /* -- delete-with-undo (used by every transaction table) -- */
   const [toast, setToast] = useState(null); // { text, listKey, item }
@@ -583,21 +607,37 @@ function FinanceApp() {
         </button>
 
         <nav className="ft-nav">
-          {NAV.map((n) => (
-            <button
-              key={n.id}
-              className={`ft-nav-item ${tab === n.id ? "active" : ""}`}
-              onClick={() => { setTab(n.id); setNavOpen(false); }}
-            >
-              <n.icon size={17} strokeWidth={1.75} />
-              <span>{n.label}</span>
-              {n.id === "debts" && overdueDebtsCount > 0 && <span className="ft-nav-badge">{overdueDebtsCount}</span>}
-            </button>
-          ))}
+          {NAV_GROUPS.map((g) => {
+            const isCollapsed = !!collapsedGroups[g.id];
+            return (
+              <div key={g.id} className="ft-nav-group">
+                {g.label && (
+                  <button className="ft-nav-group-label" onClick={() => setCollapsedGroups((c) => ({ ...c, [g.id]: !c[g.id] }))}>
+                    <span>{g.label}</span>
+                    <ChevronRight size={12} className={isCollapsed ? "" : "ft-rot90"} />
+                  </button>
+                )}
+                {g.items.map((id) => NAV.find((n) => n.id === id)).filter((n) => n && (!isCollapsed || tab === n.id)).map((n) => (
+                  <button
+                    key={n.id}
+                    className={`ft-nav-item ${tab === n.id ? "active" : ""}`}
+                    onClick={() => { setTab(n.id); setNavOpen(false); }}
+                  >
+                    <n.icon size={17} strokeWidth={1.75} />
+                    <span>{n.label}</span>
+                    {n.id === "debts" && overdueDebtsCount > 0 && <span className="ft-nav-badge">{overdueDebtsCount}</span>}
+                  </button>
+                ))}
+              </div>
+            );
+          })}
         </nav>
 
         <button className="ft-btn ft-sidebar-export" onClick={() => exportToExcel(data)}>
           <FileSpreadsheet size={15} /> Экспорт в Excel
+        </button>
+        <button className="ft-btn ft-sidebar-export" onClick={undoLast} disabled={historyLen === 0} title="Ctrl+Z">
+          <Undo2 size={15} /> Отменить изменение {historyLen > 0 && <span className="ft-kbd">{historyLen}</span>}
         </button>
 
         <div className="ft-theme-row">
@@ -760,7 +800,7 @@ function useIncomeMatrix(data) {
     });
     totals.total = grand;
     return { rows, totals, types };
-  }, [data.incomeTx, data.settings.incomeTypes, data.year]);
+  }, [data.incomeTx, data.settings.incomeTypes, data.year, data.settings.incomeCutoffDay]);
 }
 
 function useInvestPlanFact(data, incomeRows) {
@@ -852,39 +892,7 @@ function useHoldings(data) {
 /*  Dashboard                                                                */
 /* ---------------------------------------------------------------------- */
 
-function computeFinancialScore({ depositBal, avgMonthlyIncome, cardMatrix, holdings, totalValue, pace }) {
-  const clamp = (v) => Math.max(0, Math.min(1, v));
 
-  const monthsCovered = avgMonthlyIncome > 0 ? depositBal / avgMonthlyIncome : null;
-  const reservePoints = monthsCovered == null ? 12.5 : clamp(monthsCovered / 6) * 25;
-
-  const totalLimit = cardMatrix.reduce((s, c) => s + (c.limit || 0), 0);
-  const totalUsed = cardMatrix.reduce((s, c) => s + (c.used < 0 ? -c.used : 0), 0);
-  const utilization = totalLimit > 0 ? totalUsed / totalLimit : 0;
-  const debtPoints = totalLimit > 0 ? clamp(1 - utilization) * 25 : 25;
-
-  const topShare = totalValue > 0 && holdings.length ? Math.max(...holdings.map((h) => h.currentValue / totalValue)) : null;
-  const diversificationPoints = topShare == null ? 12.5 : clamp(1 - topShare) * 25;
-
-  const pacePoints = pace == null ? 12.5 : clamp(pace) * 25;
-
-  const total = Math.round(reservePoints + debtPoints + diversificationPoints + pacePoints);
-  let label, tone;
-  if (total >= 80) { label = "Отлично"; tone = "positive"; }
-  else if (total >= 60) { label = "Хорошо"; tone = "positive"; }
-  else if (total >= 40) { label = "Средне"; tone = ""; }
-  else { label = "Стоит обратить внимание"; tone = "negative"; }
-
-  return {
-    total, label, tone,
-    parts: [
-      { name: "Резерв на вкладах", points: Math.round(reservePoints) },
-      { name: "Долговая нагрузка по картам", points: Math.round(debtPoints) },
-      { name: "Диверсификация портфеля", points: Math.round(diversificationPoints) },
-      { name: "Темп выполнения плана", points: Math.round(pacePoints) },
-    ],
-  };
-}
 
 function Dashboard({ data }) {
   const { rows: incomeRows, totals } = useIncomeMatrix(data);
@@ -922,12 +930,22 @@ function Dashboard({ data }) {
   const iOwe = data.personalDebts.filter((d) => d.direction === "i_owe" && !d.settled).reduce((s, d) => s + d.amount, 0);
   const hasDebts = owedToMe > 0 || iOwe > 0;
 
-  const monthsWithIncome = incomeRows.filter((r) => r.total > 0).length;
-  const avgMonthlyIncome = monthsWithIncome ? totalIncome / monthsWithIncome : 0;
-  const financialScore = hasAny ? computeFinancialScore({ depositBal, avgMonthlyIncome, cardMatrix, holdings, totalValue: holdingsValue, pace }) : null;
+  const attentionItems = [];
+  const stocksNoTicker = holdings.filter((h) => h.assetType === "Акция" && !h.ticker);
+  if (stocksNoTicker.length) attentionItems.push({ title: "У акций не указан тикер", text: `${stocksNoTicker.map((h) => h.name).join(", ")} — цены с MOEX по ним не обновятся (вкладка «Инвестиции»).` });
+  const bondsNoParams = holdings.filter((h) => {
+    if (h.assetType !== "Облигация" || h.qty <= 0) return false;
+    const bd = data.bondDetails[h.name];
+    return !bd || !bd.paymentsPerYear || !bd.nextPaymentDate || (!bd.floating && bd.couponAmount == null);
+  });
+  if (bondsNoParams.length) attentionItems.push({ title: "Не заданы условия купонов", text: `${bondsNoParams.map((h) => h.name).join(", ")} — заполните на вкладке «Выплаты», иначе их купоны не попадут в график.` });
+  const overdueCount = data.personalDebts.filter((d) => !d.settled && d.dueDate && d.dueDate < todayStr()).length;
+  if (overdueCount) attentionItems.push({ title: "Просрочены личные долги", text: `Записей: ${overdueCount} (вкладка «Личные долги»).` });
+  const backupDays = data.lastBackupAt ? Math.floor((Date.now() - new Date(data.lastBackupAt).getTime()) / 86400000) : null;
+  if (hasAny && (backupDays == null || backupDays > 30)) attentionItems.push({ title: "Давно нет резервной копии", text: backupDays == null ? "Копия ещё ни разу не сохранялась (Настройки → Локальная база данных)." : `Последняя копия — ${backupDays} дн. назад.` });
 
   const todayStamp = todayStr();
-  const in14Days = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+  const in14Days = addDaysStr(todayStr(), 14);
   const upcomingDebts = data.personalDebts
     .filter((d) => !d.settled && d.dueDate && d.dueDate <= in14Days)
     .sort((a, b) => (a.dueDate < b.dueDate ? -1 : 1));
@@ -988,31 +1006,23 @@ function Dashboard({ data }) {
         <div className="ft-highlight-value">{fmt(netWorth)}</div>
       </Card>
 
-      {financialScore && (
+      {attentionItems.length > 0 && (
         <Card>
           <div className="ft-card-title-row">
-            <div className="ft-card-title">Финансовый скоринг</div>
-            <HeartPulse size={16} strokeWidth={1.75} className="ft-stat-icon" />
+            <div className="ft-card-title">Требует внимания</div>
+            <AlertTriangle size={16} strokeWidth={1.75} className="ft-stat-icon" />
           </div>
-          <div className="ft-score-layout">
-            <div className="ft-score-circle">
-              <div className={`ft-score-number ${financialScore.tone}`}>{financialScore.total}</div>
-              <div className="ft-score-max">/ 100</div>
-            </div>
-            <div className="ft-score-details">
-              <div className={`ft-score-label ${financialScore.tone}`}>{financialScore.label}</div>
-              <div className="ft-score-parts">
-                {financialScore.parts.map((p) => (
-                  <div key={p.name} className="ft-score-part">
-                    <span>{p.name}</span>
-                    <ProgressBar value={p.points / 25} />
-                    <span className="ft-score-part-value">{p.points}/25</span>
-                  </div>
-                ))}
+          <div className="ft-reco-menu">
+            {attentionItems.map((a, i) => (
+              <div key={i} className="ft-reco-item ft-reco-info">
+                <AlertTriangle size={16} strokeWidth={1.75} className="ft-reco-icon" />
+                <div>
+                  <div className="ft-reco-title">{a.title}</div>
+                  <div className="ft-reco-text">{a.text}</div>
+                </div>
               </div>
-            </div>
+            ))}
           </div>
-          <div className="ft-help">Условная оценка по вашим же цифрам (резерв, долг, диверсификация, темп плана) — не финансовая рекомендация, просто ориентир.</div>
         </Card>
       )}
 
@@ -1330,7 +1340,7 @@ function IncomeTab({ data, update, onRemove }) {
 
       <Card>
         <div className="ft-card-title">Распределение по месяцам</div>
-        <div className="ft-help">Поступления до 10-го числа включительно засчитываются в предыдущий отчётный месяц.</div>
+        <div className="ft-help">{(data.settings.incomeCutoffDay ?? 10) > 1 ? `Поступления с 1-го по ${(data.settings.incomeCutoffDay ?? 10) - 1}-е число включительно засчитываются в предыдущий отчётный месяц (меняется в «Настройки → Отчётный месяц доходов»).` : "Перенос отключён: доход относится к месяцу даты поступления."}</div>
         <div className="ft-table-scroll">
           <table className="ft-table ft-table-dense">
             <thead>
@@ -2448,7 +2458,7 @@ function InvestTab({ data, update, onRemove }) {
         )}
         {moexStatus && !moexStatus.loading && moexStatus.results.some((r) => !r.ok) && (
           <div className="ft-help ft-overdue">
-            Не удалось получить цену: {moexStatus.results.filter((r) => !r.ok).map((r) => `${r.name} (${r.ticker})`).join(", ")}. Проверьте правильность тикера.
+            {moexStatus.results.every((r) => !r.ok) ? "Не удалось получить данные ни по одной бумаге: нет интернета, биржа недоступна или браузер блокирует запрос. Цены можно ввести вручную в колонке «Тек. цена»." : `Не удалось получить цену: ${moexStatus.results.filter((r) => !r.ok).map((r) => `${r.name} (${r.ticker})`).join(", ")}. Проверьте правильность тикера.`}
           </div>
         )}
         {holdings.length === 0 ? <EmptyState text="Портфель пуст — добавьте первую покупку." /> : (
@@ -2565,28 +2575,29 @@ function InvestTab({ data, update, onRemove }) {
 /* ---------------------------------------------------------------------- */
 
 function addMonths(dateStr, n) {
-  const d = new Date(dateStr);
-  d.setMonth(d.getMonth() + n);
-  return d.toISOString().slice(0, 10);
+  const p = parseYMD(dateStr);
+  const total = p.y * 12 + p.m + n;
+  const y = Math.floor(total / 12);
+  const m = total - y * 12;
+  const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return `${y}-${pad2(m + 1)}-${pad2(Math.min(p.d, dim))}`;
 }
 
 function generateSchedule(startDate, intervalMonths, cutoffDate, maxCount) {
   if (!startDate || !intervalMonths) return [];
+  const cap = maxCount || 60;
+  const today = todayStr();
   const out = [];
-  let d = startDate;
-  let guard = 0;
-  while (guard < (maxCount || 240)) {
+  for (let k = 0; k < 800 && out.length < cap; k++) {
+    const d = addMonths(startDate, k * intervalMonths);
     if (cutoffDate && d > cutoffDate) break;
-    if (d >= todayStr()) out.push(d);
-    if (out.length >= (maxCount || 60)) break;
-    d = addMonths(d, intervalMonths);
-    guard++;
+    if (d >= today) out.push(d);
   }
   return out;
 }
 
 function monthLabelRu(dateStr) {
-  const d = new Date(dateStr);
+  const d = parseLocalDate(dateStr);
   const label = d.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
   return label.charAt(0).toUpperCase() + label.slice(1) + " г.";
 }
@@ -2603,21 +2614,14 @@ function generateYearSchedule(anchorDate, intervalMonths, year, maturityDate) {
   if (!anchorDate || !intervalMonths) return [];
   const yearStart = `${year}-01-01`;
   const yearEnd = `${year}-12-31`;
-  const effectiveEnd = maturityDate && maturityDate < yearEnd ? maturityDate : yearEnd;
-  let d = anchorDate;
-  let guard = 0;
-  while (guard < 600) {
-    const prev = addMonths(d, -intervalMonths);
-    if (prev < yearStart) break;
-    d = prev;
-    guard++;
-  }
+  const end = maturityDate && maturityDate < yearEnd ? maturityDate : yearEnd;
+  const a = parseYMD(anchorDate);
+  const k0 = Math.floor((year * 12 - (a.y * 12 + a.m)) / intervalMonths) - 1;
   const dates = [];
-  guard = 0;
-  while (d <= effectiveEnd && guard < 600) {
+  for (let k = k0; k < k0 + 400; k++) {
+    const d = addMonths(anchorDate, k * intervalMonths);
+    if (d > end) break;
     if (d >= yearStart) dates.push(d);
-    d = addMonths(d, intervalMonths);
-    guard++;
   }
   return dates;
 }
@@ -2648,7 +2652,7 @@ function computeBondDuration(bd, qty) {
 }
 
 function CouponTicket({ code, date, amount, paid, unknown, onEdit }) {
-  const dateLabel = new Date(date).toLocaleDateString("ru-RU", { day: "2-digit", month: "short", year: "numeric" });
+  const dateLabel = parseLocalDate(date).toLocaleDateString("ru-RU", { day: "2-digit", month: "short", year: "numeric" });
   return (
     <div className={`ft-coupon ${paid ? "ft-coupon-paid" : ""} ${unknown ? "ft-coupon-unknown" : ""}`}>
       <div className="ft-coupon-code">{code}</div>
@@ -2774,7 +2778,7 @@ function PaymentsTab({ data, update }) {
   const bondMaturityYears = bondNames
     .map((name) => data.bondDetails[name]?.maturityDate)
     .filter(Boolean)
-    .map((d) => new Date(d).getFullYear());
+    .map((d) => txYear(d));
   const lastYear = bondMaturityYears.length ? Math.max(...bondMaturityYears, data.year) : data.year;
   const yearsRange = [];
   for (let y = data.year; y <= Math.min(lastYear, data.year + 15); y++) yearsRange.push(y);
@@ -3118,7 +3122,7 @@ function TaxesTab({ data, update }) {
 
   return (
     <div className="ft-stack">
-      <SectionTitle eyebrow="НДФЛ" title="Налоги" />
+      <SectionTitle eyebrow="НДФЛ · оценка" title="Налоги" />
       <div className="ft-help">Оценочный расчёт на основе сумм дивидендов/купонов за {data.year} год и взноса на ИИС — не является налоговой консультацией и не заменяет справку 2-НДФЛ от брокера или расчёт в личном кабинете ФНС. Уточняйте точные суммы там.</div>
 
       <div className="ft-grid-3">
@@ -3729,6 +3733,7 @@ function SettingsTab({ data, update }) {
       try {
         const parsed = JSON.parse(reader.result);
         if (!parsed || typeof parsed !== "object") throw new Error("bad file");
+        if ((parsed.schemaVersion || 0) > 2 && !confirm("Эта копия создана более новой версией приложения — часть данных может отобразиться неверно. Всё равно загрузить?")) return;
         update(() => migrateData(parsed));
         setImportMsg({ ok: true, text: "Резервная копия загружена." });
       } catch (err) {
@@ -3748,6 +3753,16 @@ function SettingsTab({ data, update }) {
         <div className="ft-form-row">
           <Field label="Год">
             <input type="number" value={data.year} onChange={(e) => setYear(e.target.value)} />
+          </Field>
+        </div>
+      </Card>
+
+      <Card>
+        <div className="ft-card-title">Отчётный месяц доходов</div>
+        <div className="ft-help">Доходы, поступившие до этого числа месяца (не включая его), относятся к предыдущему месяцу — например, зарплата за прошлый месяц, выплаченная 5-го. Поставьте 1, чтобы отключить перенос.</div>
+        <div className="ft-form-row">
+          <Field label="Число месяца">
+            <input type="number" min="1" max="28" value={s.incomeCutoffDay ?? 10} onChange={(e) => update((d) => { d.settings.incomeCutoffDay = Math.max(1, Math.min(28, Number(e.target.value) || 1)); return d; })} />
           </Field>
         </div>
       </Card>
@@ -3990,6 +4005,14 @@ function Style() {
       .ft-nav-item:hover { background: var(--surface-hover); color: var(--text); }
       .ft-nav-item.active { background: var(--surface); color: var(--accent); border-left-color: var(--accent); }
       .ft-nav-item { position: relative; }
+      .ft-nav-group { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+      .ft-nav-group-label {
+        display: flex; align-items: center; justify-content: space-between; background: none; border: none;
+        color: var(--muted); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase;
+        padding: 6px 10px 3px; cursor: pointer; font-family: inherit;
+      }
+      .ft-nav-group-label:hover { color: var(--text); }
+      .ft-rot90 { transform: rotate(90deg); }
       .ft-nav-badge {
         margin-left: auto; background: var(--negative); color: #fff; font-size: 10px; font-weight: 600;
         border-radius: 999px; min-width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; padding: 0 4px;
@@ -4391,9 +4414,7 @@ function Style() {
 }
 
 
-/* ---------------------------------------------------------------------- */
-/*  Mount (standalone build)                                                */
-/* ---------------------------------------------------------------------- */
+/* ---- Mount (standalone build) ---- */
 import { createRoot } from "react-dom/client";
 createRoot(document.getElementById("root")).render(<FinanceApp />);
 
