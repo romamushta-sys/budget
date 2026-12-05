@@ -58,7 +58,8 @@ import {
   CheckCircle2, Circle, Undo2, Search, Calculator, Clock,
   Zap, RefreshCw, Layers, ShieldCheck, Calendar, BarChart3,
   Percent, ClipboardList, Bell, History, Scale, Tag,
-  AlertTriangle
+  AlertTriangle,
+  Cloud
 } from "lucide-react";
 
 /* ---------------------------------------------------------------------- */
@@ -430,6 +431,389 @@ function EditableName({ value, onSave }) {
 /*  App                                                                      */
 /* ---------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------- */
+/*  Облачная синхронизация: Supabase REST + шифрование AES-GCM в браузере   */
+/* ---------------------------------------------------------------------- */
+
+const SYNC_META_KEY = "finance-sync-v1";
+const PBKDF2_ITER = 250000;
+const CLOUD_STATUS_LABEL = {
+  off: "", idle: "Облако: подключено", syncing: "Облако: синхронизация…", synced: "Облако: синхронизировано",
+  dirty: "Облако: ждёт отправки", offline: "Облако: нет связи", conflict: "Облако: конфликт версий",
+  auth: "Облако: нужен вход", badpass: "Облако: неверная фраза", needpass: "Облако: введите фразу", error: "Облако: ошибка",
+};
+
+function isEmptyData(d) {
+  return !((d.incomeTx || []).length || (d.cardTx || []).length || (d.depositTx || []).length || (d.investTx || []).length || (d.personalDebts || []).length || (d.archives || []).length);
+}
+function randomId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(8))).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function b64enc(buf) {
+  const b = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s);
+}
+function b64dec(str) {
+  const s = atob(str);
+  const b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b;
+}
+async function deriveSyncKey(pass, saltBytes, iter) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt: saltBytes, iterations: iter, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function encryptPayload(obj, pass, saltB64) {
+  const salt = saltB64 ? b64dec(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const key = await deriveSyncKey(pass, salt, PBKDF2_ITER);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(obj)));
+  return JSON.stringify({ v: 1, iter: PBKDF2_ITER, salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct) });
+}
+async function decryptPayload(text, pass) {
+  const env = JSON.parse(text);
+  const key = await deriveSyncKey(pass, b64dec(env.salt), env.iter);
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64dec(env.iv) }, key, b64dec(env.ct));
+  return { data: JSON.parse(new TextDecoder().decode(pt)), salt: env.salt };
+}
+
+async function sbFetch(cfg, path, opts = {}) {
+  const res = await fetch(cfg.url.replace(/\/+$/, "") + path, {
+    method: opts.method || "GET",
+    headers: Object.assign({ apikey: cfg.anonKey, "Content-Type": "application/json" }, opts.token ? { Authorization: "Bearer " + opts.token } : {}, opts.headers || {}),
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (e) { json = null; }
+  return { status: res.status, ok: res.ok, json };
+}
+function sessionFrom(j) {
+  return { access: j.access_token, refresh: j.refresh_token, expiresAt: Date.now() + (j.expires_in || 3600) * 1000 };
+}
+function authMessage(j, fallback) {
+  return (j && (j.error_description || j.msg || j.message)) || fallback;
+}
+function authFail() {
+  const e = new Error("Сессия истекла — войдите заново");
+  e.auth = true;
+  return e;
+}
+async function sbSignIn(cfg, email, password) {
+  const r = await sbFetch(cfg, "/auth/v1/token?grant_type=password", { method: "POST", body: { email, password } });
+  if (!r.ok) throw new Error(authMessage(r.json, "Не удалось войти — проверьте email и пароль"));
+  return sessionFrom(r.json);
+}
+async function sbSignUp(cfg, email, password) {
+  const r = await sbFetch(cfg, "/auth/v1/signup", { method: "POST", body: { email, password } });
+  if (!r.ok) throw new Error(authMessage(r.json, "Не удалось создать аккаунт"));
+  return r.json && r.json.access_token ? sessionFrom(r.json) : null;
+}
+async function sbRefresh(cfg, refresh) {
+  const r = await sbFetch(cfg, "/auth/v1/token?grant_type=refresh_token", { method: "POST", body: { refresh_token: refresh } });
+  if (!r.ok) throw authFail();
+  return sessionFrom(r.json);
+}
+async function ensureSession(cfg, session, force) {
+  if (!force && session.expiresAt - Date.now() > 60000) return session;
+  return sbRefresh(cfg, session.refresh);
+}
+async function cloudFetch(cfg, token) {
+  const r = await sbFetch(cfg, "/rest/v1/budget_data?select=payload,version,updated_at,client_id", { token });
+  if (r.status === 401 || r.status === 403) throw authFail();
+  if (!r.ok) throw new Error(authMessage(r.json, "Ошибка сервера " + r.status));
+  return Array.isArray(r.json) && r.json.length ? r.json[0] : null;
+}
+async function cloudPush(cfg, token, payload, expectedVersion, clientId) {
+  const prefer = { Prefer: "return=representation" };
+  let r;
+  if (!expectedVersion) {
+    r = await sbFetch(cfg, "/rest/v1/budget_data", { method: "POST", token, headers: prefer, body: { payload, version: 1, client_id: clientId } });
+    if (r.status === 409) return { conflict: true };
+  } else {
+    r = await sbFetch(cfg, "/rest/v1/budget_data?version=eq." + expectedVersion, { method: "PATCH", token, headers: prefer, body: { payload, version: expectedVersion + 1, client_id: clientId, updated_at: new Date().toISOString() } });
+  }
+  if (r.status === 401 || r.status === 403) throw authFail();
+  if (!r.ok) throw new Error(authMessage(r.json, "Ошибка сервера " + r.status));
+  if (!Array.isArray(r.json) || !r.json.length) return { conflict: true };
+  return { version: r.json[0].version };
+}
+
+function useCloudSync({ data, loaded, applyRemote }) {
+  const [meta, setMeta] = useState(null);
+  const [metaLoaded, setMetaLoaded] = useState(false);
+  const [status, setStatus] = useState("off");
+  const [message, setMessage] = useState("");
+  const [messageKind, setMessageKind] = useState("error");
+  const [conflict, setConflict] = useState(null);
+  const metaRef = useRef(null);
+  const passRef = useRef("");
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const seenRef = useRef(null);
+  const busyRef = useRef(false);
+  const timerRef = useRef(null);
+  const syncRef = useRef(null);
+
+  const say = useCallback((text, kind) => { setMessage(text); setMessageKind(kind || "error"); }, []);
+  const saveMeta = useCallback(async (patch) => {
+    const next = { ...(metaRef.current || {}), ...patch };
+    metaRef.current = next;
+    setMeta(next);
+    try { await window.storage.set(SYNC_META_KEY, JSON.stringify(next)); } catch (e) { /* ignore */ }
+    return next;
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get(SYNC_META_KEY);
+        if (res && res.value) {
+          const m = JSON.parse(res.value);
+          metaRef.current = m;
+          setMeta(m);
+          if (m.pass) passRef.current = m.pass;
+          if (m.session) setStatus(m.pass ? "idle" : "needpass");
+        }
+      } catch (e) { /* first run */ }
+      setMetaLoaded(true);
+    })();
+  }, []);
+
+  const syncNow = useCallback(async (opts = {}) => {
+    const m0 = metaRef.current;
+    if (!m0 || !m0.cfg || !m0.session) return;
+    if (!passRef.current) { setStatus("needpass"); return; }
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setStatus("syncing");
+    setMessage("");
+    try {
+      if (!window.crypto || !window.crypto.subtle) throw new Error("Шифрование недоступно: откройте приложение по https-адресу (или localhost).");
+      const session = await ensureSession(m0.cfg, m0.session, opts.forceRefresh);
+      if (session !== m0.session) await saveMeta({ session });
+      const remote = await cloudFetch(m0.cfg, session.access);
+      const m = metaRef.current;
+      const localEmpty = isEmptyData(dataRef.current);
+      let remoteSalt = null;
+      if (remote) { try { remoteSalt = JSON.parse(remote.payload).salt; } catch (e) { /* ignore */ } }
+
+      if (remote && remote.version !== (m.lastVersion || 0)) {
+        const dec = await decryptPayload(remote.payload, passRef.current);
+        if (!m.dirty || localEmpty || opts.takeRemote) {
+          const obj = migrateData(dec.data);
+          seenRef.current = obj;
+          applyRemote(obj);
+          await saveMeta({ lastVersion: remote.version, dirty: false, salt: dec.salt, lastSyncAt: new Date().toISOString() });
+          setStatus("synced");
+          return;
+        }
+        if (!opts.overwrite) {
+          setConflict({ updatedAt: remote.updated_at, version: remote.version });
+          setStatus("conflict");
+          return;
+        }
+      }
+
+      if (m.dirty || !remote || opts.overwrite) {
+        if (remote && localEmpty && !opts.overwrite) {
+          const ok = window.confirm("На этом устройстве данных нет, а в облаке они есть. Записать пустые данные в облако и стереть их там?\n\nОК — стереть в облаке, Отмена — загрузить данные из облака.");
+          if (!ok) { busyRef.current = false; setStatus("idle"); return syncRef.current({ takeRemote: true }); }
+        }
+        const pushed = dataRef.current;
+        const payload = await encryptPayload(pushed, passRef.current, remoteSalt || m.salt || null);
+        const res = await cloudPush(m0.cfg, session.access, payload, remote ? remote.version : 0, m.clientId);
+        if (res.conflict) {
+          setStatus("dirty");
+          clearTimeout(timerRef.current);
+          timerRef.current = setTimeout(() => syncRef.current && syncRef.current(), 1500);
+          return;
+        }
+        const stillDirty = dataRef.current !== pushed;
+        await saveMeta({ lastVersion: res.version, dirty: stillDirty, salt: JSON.parse(payload).salt, lastSyncAt: new Date().toISOString() });
+        if (stillDirty) {
+          clearTimeout(timerRef.current);
+          timerRef.current = setTimeout(() => syncRef.current && syncRef.current(), 1500);
+        }
+      }
+      setStatus("synced");
+    } catch (e) {
+      if (e && e.auth && !opts._retried) {
+        busyRef.current = false;
+        return syncRef.current({ ...opts, _retried: true, forceRefresh: true });
+      }
+      if (e && e.auth) { setStatus("auth"); say("Сессия истекла — войдите заново."); }
+      else if (e && e.name === "OperationError") { setStatus("badpass"); say("Неверная парольная фраза — данные в облаке не тронуты."); }
+      else if (e instanceof TypeError) { setStatus("offline"); say("Нет связи с сервером (или неверный адрес проекта). Изменения сохранены на устройстве и отправятся позже."); }
+      else { setStatus("error"); say((e && e.message) || String(e)); }
+    } finally {
+      busyRef.current = false;
+    }
+  }, []);
+  syncRef.current = syncNow;
+
+  useEffect(() => {
+    if (loaded && metaLoaded && metaRef.current && metaRef.current.session && passRef.current) syncRef.current();
+  }, [loaded, metaLoaded]);
+
+  useEffect(() => {
+    const onVisible = () => { if (document.visibilityState === "visible") syncRef.current && syncRef.current(); };
+    const onOnline = () => syncRef.current && syncRef.current();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", onOnline);
+    return () => { document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("online", onOnline); };
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    if (seenRef.current === null) { seenRef.current = data; return; }
+    if (seenRef.current === data) return;
+    seenRef.current = data;
+    const m = metaRef.current;
+    if (!m || !m.session) return;
+    saveMeta({ dirty: true });
+    setStatus((s) => (s === "conflict" ? s : "dirty"));
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => syncRef.current && syncRef.current(), 3000);
+  }, [data, loaded]);
+
+  const signIn = useCallback(async (f) => {
+    setMessage("");
+    try {
+      if (!f.url || !f.anonKey || !f.email || !f.password) throw new Error("Заполните адрес проекта, ключ, email и пароль.");
+      if (!f.pass || f.pass.length < 8) throw new Error("Парольная фраза шифрования — не короче 8 символов.");
+      if (f.pass !== f.pass2) throw new Error("Парольные фразы не совпадают.");
+      const cfg = { url: f.url.trim(), anonKey: f.anonKey.trim(), email: f.email.trim() };
+      const session = f.create ? await sbSignUp(cfg, cfg.email, f.password) : await sbSignIn(cfg, cfg.email, f.password);
+      if (!session) { say("Аккаунт создан. Подтвердите email по ссылке из письма, затем нажмите «Войти».", "info"); return false; }
+      passRef.current = f.pass;
+      await saveMeta({
+        cfg, session, lastVersion: 0, dirty: !isEmptyData(dataRef.current), salt: null,
+        clientId: (metaRef.current && metaRef.current.clientId) || randomId(),
+        pass: f.remember ? f.pass : undefined, remember: !!f.remember,
+      });
+      await syncRef.current();
+      return true;
+    } catch (e) {
+      setStatus("error");
+      say(e instanceof TypeError ? "Не удалось связаться с сервером — проверьте адрес проекта и интернет." : e.message);
+      return false;
+    }
+  }, []);
+
+  const signOut = useCallback(async () => {
+    clearTimeout(timerRef.current);
+    passRef.current = "";
+    await saveMeta({ session: null, pass: undefined, lastVersion: 0, dirty: false });
+    setConflict(null);
+    setStatus("off");
+    setMessage("");
+  }, []);
+
+  const unlock = useCallback(async (pass) => {
+    passRef.current = pass;
+    if (metaRef.current && metaRef.current.remember) await saveMeta({ pass });
+    await syncRef.current();
+  }, []);
+
+  const resolveConflict = useCallback((choice) => {
+    setConflict(null);
+    if (choice === "remote") syncRef.current({ takeRemote: true });
+    else if (choice === "local") syncRef.current({ overwrite: true });
+    else setStatus("conflict");
+  }, []);
+
+  return { meta, status, message, messageKind, conflict, signIn, signOut, unlock, resolveConflict, syncNow: () => syncRef.current({}) };
+}
+
+function ConflictModal({ sync }) {
+  if (!sync.conflict) return null;
+  const when = sync.conflict.updatedAt ? new Date(sync.conflict.updatedAt).toLocaleString("ru-RU") : "—";
+  return (
+    <div className="ft-modal-overlay">
+      <div className="ft-modal">
+        <div className="ft-card-title">Данные изменились в двух местах</div>
+        <div className="ft-help">В облаке есть более новая версия (изменена {when}), а на этом устройстве остались неотправленные правки. Что оставить?</div>
+        <div className="ft-modal-actions">
+          <button data-testid="conflict-remote" className="ft-btn ft-btn-primary" onClick={() => sync.resolveConflict("remote")}>Взять версию из облака</button>
+          <button data-testid="conflict-local" className="ft-btn" onClick={() => sync.resolveConflict("local")}>Оставить мою и перезаписать облако</button>
+          <button className="ft-btn" onClick={() => sync.resolveConflict("later")}>Решить позже</button>
+        </div>
+        <div className="ft-help">Если взять версию из облака, ваши правки можно вернуть кнопкой «Отменить изменение» (Ctrl+Z), пока страница не закрыта.</div>
+      </div>
+    </div>
+  );
+}
+
+function CloudSyncCard({ sync }) {
+  const m = sync.meta;
+  const signed = !!(m && m.session);
+  const [f, setF] = useState({ url: "", anonKey: "", email: "", password: "", pass: "", pass2: "", remember: true });
+  const [busy, setBusy] = useState(false);
+  const [unlockPass, setUnlockPass] = useState("");
+  useEffect(() => {
+    if (m && m.cfg) setF((p) => ({ ...p, url: p.url || m.cfg.url, anonKey: p.anonKey || m.cfg.anonKey, email: p.email || m.cfg.email, remember: m.remember !== false }));
+  }, [m && m.cfg && m.cfg.url]);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
+  const go = async (create) => {
+    setBusy(true);
+    const ok = await sync.signIn({ ...f, create });
+    setBusy(false);
+    if (ok) setF((p) => ({ ...p, password: "", pass: "", pass2: "" }));
+  };
+  return (
+    <Card>
+      <div className="ft-card-title-row">
+        <div className="ft-card-title">Облачная синхронизация (Supabase)</div>
+        <Cloud size={16} strokeWidth={1.75} className="ft-stat-icon" />
+      </div>
+      <div className="ft-help">Данные шифруются парольной фразой прямо в вашем браузере: сервер хранит только шифротекст. Фразу нужно запомнить — без неё данные в облаке не восстановить (поэтому резервные JSON-копии по-прежнему нужны). Пошаговая настройка — в файле SUPABASE.md.</div>
+      {sync.message && <div className={`ft-import-msg ${sync.messageKind === "error" ? "error" : "ok"}`} data-testid="cloud-message">{sync.message}</div>}
+      {signed ? (
+        <>
+          <div className={`ft-cloud-summary ${sync.status}`} data-testid="cloud-status">
+            {m.cfg.email} · {CLOUD_STATUS_LABEL[sync.status] || "Облако: подключено"} · последняя синхронизация: {m.lastSyncAt ? new Date(m.lastSyncAt).toLocaleString("ru-RU") : "—"}
+          </div>
+          {sync.status === "needpass" && (
+            <div className="ft-form-row">
+              <Field label="Парольная фраза шифрования">
+                <input type="password" data-testid="cloud-unlock-pass" value={unlockPass} onChange={(e) => setUnlockPass(e.target.value)} />
+              </Field>
+              <button className="ft-btn ft-btn-primary" onClick={() => sync.unlock(unlockPass)}>Разблокировать</button>
+            </div>
+          )}
+          <div className="ft-form-row">
+            <button data-testid="cloud-sync" className="ft-btn ft-btn-primary" onClick={() => sync.syncNow()}><RefreshCw size={14} /> Синхронизировать сейчас</button>
+            <button data-testid="cloud-logout" className="ft-btn" onClick={sync.signOut}>Выйти</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="ft-form-row wrap">
+            <Field label="Адрес проекта (Project URL)"><input data-testid="cloud-url" type="text" placeholder="https://xxxx.supabase.co" value={f.url} onChange={set("url")} /></Field>
+            <Field label="Публичный ключ (anon / publishable)"><input data-testid="cloud-key" type="text" value={f.anonKey} onChange={set("anonKey")} /></Field>
+          </div>
+          <div className="ft-form-row wrap">
+            <Field label="Email"><input data-testid="cloud-email" type="text" value={f.email} onChange={set("email")} /></Field>
+            <Field label="Пароль от аккаунта"><input data-testid="cloud-password" type="password" value={f.password} onChange={set("password")} /></Field>
+          </div>
+          <div className="ft-form-row wrap">
+            <Field label="Парольная фраза шифрования (от 8 символов)"><input data-testid="cloud-pass" type="password" value={f.pass} onChange={set("pass")} /></Field>
+            <Field label="Повторите фразу"><input data-testid="cloud-pass2" type="password" value={f.pass2} onChange={set("pass2")} /></Field>
+          </div>
+          <label className="ft-checkbox-label"><input type="checkbox" checked={f.remember} onChange={set("remember")} /> Запомнить фразу на этом устройстве (локальные данные и так хранятся здесь открыто)</label>
+          <div className="ft-form-row" style={{ marginTop: 12 }}>
+            <button data-testid="cloud-login" className="ft-btn ft-btn-primary" disabled={busy} onClick={() => go(false)}>Войти</button>
+            <button data-testid="cloud-create" className="ft-btn" disabled={busy} onClick={() => go(true)}>Создать аккаунт</button>
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
 const NAV_GROUPS = [
   { id: "overview", label: "Обзор", items: ["dashboard", "analytics", "yearsummary"] },
   { id: "money", label: "Деньги", items: ["income", "cards", "deposit", "debts"] },
@@ -503,6 +887,14 @@ function FinanceApp() {
     setHistoryLen(historyRef.current.length);
     setData(prev);
   }, []);
+
+  const applyRemote = useCallback((obj) => {
+    historyRef.current.push(dataRef.current);
+    if (historyRef.current.length > 30) historyRef.current.shift();
+    setHistoryLen(historyRef.current.length);
+    setData(obj);
+  }, []);
+  const sync = useCloudSync({ data, loaded, applyRemote });
 
   /* -- keyboard shortcuts (по коду клавиши — работают и в русской раскладке) -- */
   useEffect(() => {
@@ -656,6 +1048,11 @@ function FinanceApp() {
           <span className={`ft-dot ${saveState}`} />
           {saveState === "saving" ? "Сохранение…" : saveState === "error" ? "Не удалось сохранить" : "Сохранено локально"}
         </div>
+        {sync.meta && sync.meta.session && (
+          <div className={`ft-save-indicator ft-cloud-line ${sync.status}`} title={sync.message || ""}>
+            <Cloud size={12} /> {CLOUD_STATUS_LABEL[sync.status] || "Облако: подключено"}
+          </div>
+        )}
         <div className="ft-copyright">© {data.year} Мушта Роман Александрович</div>
       </aside>
 
@@ -678,7 +1075,7 @@ function FinanceApp() {
           {tab === "analytics" && <AnalyticsTab data={data} />}
           {tab === "yearsummary" && <YearSummaryTab data={data} update={update} setYear={setYear} />}
           {tab === "taxes" && <TaxesTab data={data} update={update} />}
-          {tab === "settings" && <SettingsTab data={data} update={update} />}
+          {tab === "settings" && <SettingsTab data={data} update={update} sync={sync} />}
         </div>
       </main>
 
@@ -688,6 +1085,8 @@ function FinanceApp() {
           <button onClick={undoRemove}><Undo2 size={14} /> Отменить</button>
         </div>
       )}
+
+      <ConflictModal sync={sync} />
 
       {searchOpen && (
         <SearchOverlay data={data} onClose={() => setSearchOpen(false)} onJump={(tabId) => { setTab(tabId); setSearchOpen(false); }} />
@@ -3708,7 +4107,7 @@ function TagList({ items, onAdd, onRemove, placeholder }) {
   );
 }
 
-function SettingsTab({ data, update }) {
+function SettingsTab({ data, update, sync }) {
   const s = data.settings;
   const fileInputRef = useRef(null);
   const [importMsg, setImportMsg] = useState(null);
@@ -3779,6 +4178,8 @@ function SettingsTab({ data, update }) {
           ))}
         </div>
       </Card>
+
+      <CloudSyncCard sync={sync} />
 
       <Card>
         <div className="ft-card-title">Локальная база данных</div>
@@ -4117,6 +4518,14 @@ function Style() {
         border-radius: 6px; margin-bottom: 12px; width: fit-content;
       }
       .ft-backup-status.ok { color: var(--positive); background: rgba(111,174,130,0.1); }
+      .ft-cloud-line.synced { color: var(--positive); }
+      .ft-cloud-line.dirty, .ft-cloud-line.offline, .ft-cloud-line.syncing { color: var(--accent); }
+      .ft-cloud-line.conflict, .ft-cloud-line.auth, .ft-cloud-line.badpass, .ft-cloud-line.error, .ft-cloud-line.needpass { color: var(--negative); }
+      .ft-cloud-summary { font-size: 12.5px; color: var(--muted); margin-bottom: 12px; }
+      .ft-cloud-summary.synced { color: var(--positive); }
+      .ft-modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px; }
+      .ft-modal { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 12px; padding: 22px; max-width: 480px; width: 100%; }
+      .ft-modal-actions { display: flex; flex-direction: column; gap: 8px; margin: 14px 0; }
       .ft-backup-status.stale { color: var(--accent); background: rgba(201,154,63,0.1); }
 
       .ft-save-indicator { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted); padding: 8px; font-family: 'IBM Plex Mono', monospace; }
