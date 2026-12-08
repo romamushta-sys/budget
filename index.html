@@ -496,10 +496,18 @@ function sessionFrom(j) {
 function authMessage(j, fallback) {
   return (j && (j.error_description || j.msg || j.message)) || fallback;
 }
-function authFail() {
+function authFail(r) {
   const e = new Error("Сессия истекла — войдите заново");
   e.auth = true;
+  e.detail = r && r.json ? [r.json.message || r.json.error_description || r.json.msg, r.json.code].filter(Boolean).join(" · ") : "";
   return e;
+}
+function serverError(r) {
+  const info = r.json ? [r.json.message || r.json.error_description || r.json.msg, r.json.code ? "код " + r.json.code : null].filter(Boolean).join(", ") : "";
+  let hint = "";
+  if (r.status === 403) hint = " Нет прав на таблицу budget_data: выполните supabase.sql целиком (в нём есть команды GRANT и политики).";
+  else if (r.status === 404) hint = " Таблица budget_data не найдена: выполните supabase.sql в SQL Editor.";
+  return new Error("Ошибка сервера " + r.status + (info ? " (" + info + ")" : "") + "." + hint);
 }
 async function sbSignIn(cfg, email, password) {
   const r = await sbFetch(cfg, "/auth/v1/token?grant_type=password", { method: "POST", body: { email, password } });
@@ -522,8 +530,8 @@ async function ensureSession(cfg, session, force) {
 }
 async function cloudFetch(cfg, token) {
   const r = await sbFetch(cfg, "/rest/v1/budget_data?select=payload,version,updated_at,client_id", { token });
-  if (r.status === 401 || r.status === 403) throw authFail();
-  if (!r.ok) throw new Error(authMessage(r.json, "Ошибка сервера " + r.status));
+  if (r.status === 401) throw authFail(r);
+  if (!r.ok) throw serverError(r);
   return Array.isArray(r.json) && r.json.length ? r.json[0] : null;
 }
 async function cloudPush(cfg, token, payload, expectedVersion, clientId) {
@@ -535,8 +543,8 @@ async function cloudPush(cfg, token, payload, expectedVersion, clientId) {
   } else {
     r = await sbFetch(cfg, "/rest/v1/budget_data?version=eq." + expectedVersion, { method: "PATCH", token, headers: prefer, body: { payload, version: expectedVersion + 1, client_id: clientId, updated_at: new Date().toISOString() } });
   }
-  if (r.status === 401 || r.status === 403) throw authFail();
-  if (!r.ok) throw new Error(authMessage(r.json, "Ошибка сервера " + r.status));
+  if (r.status === 401) throw authFail(r);
+  if (!r.ok) throw serverError(r);
   if (!Array.isArray(r.json) || !r.json.length) return { conflict: true };
   return { version: r.json[0].version };
 }
@@ -644,7 +652,7 @@ function useCloudSync({ data, loaded, applyRemote }) {
         busyRef.current = false;
         return syncRef.current({ ...opts, _retried: true, forceRefresh: true });
       }
-      if (e && e.auth) { setStatus("auth"); say("Сессия истекла — войдите заново."); }
+      if (e && e.auth) { setStatus("auth"); say(e.detail ? `Сервер отклонил запрос (401): ${e.detail}. Нажмите «Выйти» и войдите заново; если повторится — проверьте ключ (нужен anon/publishable, не secret).` : "Сессия истекла — войдите заново."); }
       else if (e && e.name === "OperationError") { setStatus("badpass"); say("Неверная парольная фраза — данные в облаке не тронуты."); }
       else if (e instanceof TypeError) { setStatus("offline"); say("Нет связи с сервером (или неверный адрес проекта). Изменения сохранены на устройстве и отправятся позже."); }
       else { setStatus("error"); say((e && e.message) || String(e)); }
