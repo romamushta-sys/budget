@@ -502,11 +502,12 @@ function authFail(r) {
   e.detail = r && r.json ? [r.json.message || r.json.error_description || r.json.msg, r.json.code].filter(Boolean).join(" · ") : "";
   return e;
 }
-function serverError(r) {
+function serverError(r, table) {
+  const tb = table || "budget_data";
   const info = r.json ? [r.json.message || r.json.error_description || r.json.msg, r.json.code ? "код " + r.json.code : null].filter(Boolean).join(", ") : "";
   let hint = "";
-  if (r.status === 403) hint = " Нет прав на таблицу budget_data: выполните supabase.sql целиком (в нём есть команды GRANT и политики).";
-  else if (r.status === 404) hint = " Таблица budget_data не найдена: выполните supabase.sql в SQL Editor.";
+  if (r.status === 403) hint = " Нет прав на таблицу " + tb + ": выполните актуальный supabase.sql целиком (в нём есть команды GRANT и политики).";
+  else if (r.status === 404) hint = " Таблица " + tb + " не найдена: выполните актуальный supabase.sql в SQL Editor.";
   return new Error("Ошибка сервера " + r.status + (info ? " (" + info + ")" : "") + "." + hint);
 }
 async function sbSignIn(cfg, email, password) {
@@ -549,7 +550,50 @@ async function cloudPush(cfg, token, payload, expectedVersion, clientId) {
   return { version: r.json[0].version };
 }
 
-function useCloudSync({ data, loaded, applyRemote }) {
+async function cloudListHistory(cfg, token) {
+  const r = await sbFetch(cfg, "/rest/v1/budget_history?select=id,version,saved_at,client_id&order=saved_at.desc&limit=300", { token });
+  if (r.status === 401) throw authFail(r);
+  if (!r.ok) throw serverError(r, "budget_history");
+  return Array.isArray(r.json) ? r.json : [];
+}
+async function cloudGetHistoryPayload(cfg, token, id) {
+  const r = await sbFetch(cfg, "/rest/v1/budget_history?id=eq." + encodeURIComponent(id) + "&select=payload", { token });
+  if (r.status === 401) throw authFail(r);
+  if (!r.ok) throw serverError(r, "budget_history");
+  return Array.isArray(r.json) && r.json.length ? r.json[0].payload : null;
+}
+async function cloudDelete(cfg, token, table, filter) {
+  const r = await sbFetch(cfg, "/rest/v1/" + table + "?" + filter, { method: "DELETE", token });
+  if (r.status === 401) throw authFail(r);
+  if (!r.ok) throw serverError(r, table);
+}
+/* Какие записи истории удалить: последние 2 часа — все, дальше — по одной (самой поздней) на день,
+   старше 60 дней — удалить, всего не больше 120. */
+function pickHistoryToDelete(rows, nowMs) {
+  const HOUR = 3600 * 1000;
+  const sorted = [...rows].sort((a, b) => (a.saved_at < b.saved_at ? 1 : -1));
+  const keep = new Set();
+  const days = new Set();
+  for (const r of sorted) {
+    const age = nowMs - new Date(r.saved_at).getTime();
+    if (age > 60 * 24 * HOUR) continue;
+    if (age <= 2 * HOUR) { keep.add(r.id); continue; }
+    const day = String(r.saved_at).slice(0, 10);
+    if (!days.has(day)) { days.add(day); keep.add(r.id); }
+  }
+  const kept = sorted.filter((r) => keep.has(r.id)).slice(0, 120);
+  const keepIds = new Set(kept.map((r) => r.id));
+  return rows.filter((r) => !keepIds.has(r.id)).map((r) => r.id);
+}
+async function trimHistory(cfg, token) {
+  const rows = await cloudListHistory(cfg, token);
+  if (rows.length <= 40) return 0;
+  const ids = pickHistoryToDelete(rows, Date.now());
+  if (ids.length) await cloudDelete(cfg, token, "budget_history", "id=in.(" + ids.join(",") + ")");
+  return ids.length;
+}
+
+function useCloudSync({ data, loaded, applyRemote, restoreLocal }) {
   const [meta, setMeta] = useState(null);
   const [metaLoaded, setMetaLoaded] = useState(false);
   const [status, setStatus] = useState("off");
@@ -641,6 +685,7 @@ function useCloudSync({ data, loaded, applyRemote }) {
         }
         const stillDirty = dataRef.current !== pushed;
         await saveMeta({ lastVersion: res.version, dirty: stillDirty, salt: JSON.parse(payload).salt, lastSyncAt: new Date().toISOString() });
+        trimHistory(m0.cfg, session.access).catch(() => {});
         if (stillDirty) {
           clearTimeout(timerRef.current);
           timerRef.current = setTimeout(() => syncRef.current && syncRef.current(), 1500);
@@ -653,7 +698,7 @@ function useCloudSync({ data, loaded, applyRemote }) {
         return syncRef.current({ ...opts, _retried: true, forceRefresh: true });
       }
       if (e && e.auth) { setStatus("auth"); say(e.detail ? `Сервер отклонил запрос (401): ${e.detail}. Нажмите «Выйти» и войдите заново; если повторится — проверьте ключ (нужен anon/publishable, не secret).` : "Сессия истекла — войдите заново."); }
-      else if (e && e.name === "OperationError") { setStatus("badpass"); say("Неверная парольная фраза — данные в облаке не тронуты."); }
+      else if (e && e.name === "OperationError") { setStatus("badpass"); say("Неверная парольная фраза — данные в облаке не тронуты. Если вы меняли фразу на другом устройстве, введите новую ниже."); }
       else if (e instanceof TypeError) { setStatus("offline"); say("Нет связи с сервером (или неверный адрес проекта). Изменения сохранены на устройстве и отправятся позже."); }
       else { setStatus("error"); say((e && e.message) || String(e)); }
     } finally {
@@ -733,7 +778,81 @@ function useCloudSync({ data, loaded, applyRemote }) {
     else setStatus("conflict");
   }, []);
 
-  return { meta, status, message, messageKind, conflict, signIn, signOut, unlock, resolveConflict, syncNow: () => syncRef.current({}) };
+  const errText = (e) => (e && e.auth ? "Сессия истекла — войдите заново." : e instanceof TypeError ? "Нет связи с сервером." : (e && e.message) || String(e));
+  const withSession = useCallback(async (fn) => {
+    const m = metaRef.current;
+    if (!m || !m.session) throw new Error("Нужно войти.");
+    const session = await ensureSession(m.cfg, m.session);
+    if (session !== m.session) await saveMeta({ session });
+    return fn(m.cfg, session.access, metaRef.current);
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    try { return { ok: true, list: await withSession((cfg, token) => cloudListHistory(cfg, token)) }; }
+    catch (e) { return { ok: false, error: errText(e) }; }
+  }, []);
+
+  const restoreVersion = useCallback(async (id) => {
+    try {
+      const payload = await withSession((cfg, token) => cloudGetHistoryPayload(cfg, token, id));
+      if (!payload) return { ok: false, error: "Версия не найдена." };
+      let dec;
+      try { dec = await decryptPayload(payload, passRef.current); }
+      catch (e) { return { ok: false, error: "Не удалось расшифровать: возможно, эта версия сохранена под другой парольной фразой." }; }
+      restoreLocal(migrateData(dec.data));
+      return { ok: true };
+    } catch (e) { return { ok: false, error: errText(e) }; }
+  }, []);
+
+  const changePassphrase = useCallback(async ({ oldPass, newPass, newPass2 }) => {
+    const m = metaRef.current;
+    if (!m || !m.session) return { ok: false, error: "Нужно войти." };
+    if (oldPass !== passRef.current) return { ok: false, error: "Текущая фраза введена неверно." };
+    if (!newPass || newPass.length < 8) return { ok: false, error: "Новая фраза — не короче 8 символов." };
+    if (newPass !== newPass2) return { ok: false, error: "Новые фразы не совпадают." };
+    if (newPass === oldPass) return { ok: false, error: "Новая фраза совпадает с текущей." };
+    if (busyRef.current) return { ok: false, error: "Идёт синхронизация — повторите через несколько секунд." };
+    busyRef.current = true;
+    clearTimeout(timerRef.current);
+    try {
+      return await withSession(async (cfg, token, mm) => {
+        const remote = await cloudFetch(cfg, token);
+        if (!remote) {
+          passRef.current = newPass;
+          await saveMeta({ salt: null, pass: mm.remember ? newPass : undefined, dirty: true });
+          return { ok: true };
+        }
+        if (remote.version !== (mm.lastVersion || 0) || mm.dirty) return { ok: false, error: "Сначала дождитесь статуса «синхронизировано» и повторите." };
+        try { await decryptPayload(remote.payload, oldPass); }
+        catch (e) { return { ok: false, error: "Текущая фраза не подходит к данным в облаке." }; }
+        const pushed = dataRef.current;
+        const payload = await encryptPayload(pushed, newPass, null);
+        const res = await cloudPush(cfg, token, payload, remote.version, mm.clientId);
+        if (res.conflict) return { ok: false, error: "Данные в облаке только что изменились — повторите." };
+        try { await cloudDelete(cfg, token, "budget_history", "id=gt.0"); } catch (e) { /* история со старой фразой */ }
+        passRef.current = newPass;
+        await saveMeta({ lastVersion: res.version, salt: JSON.parse(payload).salt, pass: mm.remember ? newPass : undefined, dirty: dataRef.current !== pushed, lastSyncAt: new Date().toISOString() });
+        setStatus("synced");
+        setMessage("");
+        return { ok: true };
+      });
+    } catch (e) { return { ok: false, error: errText(e) }; }
+    finally { busyRef.current = false; }
+  }, []);
+
+  const resetCloud = useCallback(async () => {
+    try {
+      await withSession(async (cfg, token) => {
+        await cloudDelete(cfg, token, "budget_history", "id=gt.0");
+        await cloudDelete(cfg, token, "budget_data", "version=gte.0");
+      });
+      await signOut();
+      say("Облачные данные удалены. Войдите снова и задайте парольную фразу — данные с этого устройства загрузятся в облако как новые.", "info");
+      return { ok: true };
+    } catch (e) { return { ok: false, error: errText(e) }; }
+  }, []);
+
+  return { meta, status, message, messageKind, conflict, signIn, signOut, unlock, resolveConflict, syncNow: () => syncRef.current({}), loadHistory, restoreVersion, changePassphrase, resetCloud };
 }
 
 function ConflictModal({ sync }) {
@@ -751,6 +870,79 @@ function ConflictModal({ sync }) {
         </div>
         <div className="ft-help">Если взять версию из облака, ваши правки можно вернуть кнопкой «Отменить изменение» (Ctrl+Z), пока страница не закрыта.</div>
       </div>
+    </div>
+  );
+}
+
+function CloudToolsPanel({ sync }) {
+  const [open, setOpen] = useState(null);
+  const [list, setList] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState(null);
+  const [ph, setPh] = useState({ oldPass: "", newPass: "", newPass2: "" });
+  const loadList = async () => {
+    setBusy(true);
+    const r = await sync.loadHistory();
+    setBusy(false);
+    if (r.ok) { setList(r.list); setNote(null); } else { setList(null); setNote({ ok: false, text: r.error }); }
+  };
+  const toggle = (k) => { setNote(null); const next = open === k ? null : k; setOpen(next); if (next === "history") loadList(); };
+  const restore = async (h) => {
+    const when = new Date(h.saved_at).toLocaleString("ru-RU");
+    if (!window.confirm(`Заменить текущие данные версией от ${when}?\n\nТекущие данные тоже сохранятся в истории — к ним можно будет вернуться.`)) return;
+    setBusy(true);
+    const r = await sync.restoreVersion(h.id);
+    setBusy(false);
+    setNote(r.ok ? { ok: true, text: `Версия от ${when} восстановлена и отправляется в облако.` } : { ok: false, text: r.error });
+  };
+  const changePhrase = async () => {
+    setBusy(true);
+    const r = await sync.changePassphrase(ph);
+    setBusy(false);
+    if (r.ok) {
+      setPh({ oldPass: "", newPass: "", newPass2: "" });
+      setNote({ ok: true, text: "Фраза изменена. На других устройствах при следующей синхронизации введите новую фразу. История версий очищена: старые версии были зашифрованы прежней фразой." });
+    } else setNote({ ok: false, text: r.error });
+  };
+  const reset = async () => {
+    if (!window.confirm("Удалить ВСЕ данные из облака (текущую версию и историю)?\n\nДанные на этом устройстве останутся. После этого нужно войти заново и задать парольную фразу.")) return;
+    setBusy(true);
+    const r = await sync.resetCloud();
+    setBusy(false);
+    if (!r.ok) setNote({ ok: false, text: r.error });
+  };
+  return (
+    <div className="ft-cloud-tools">
+      <div className="ft-cloud-tools-tabs">
+        <button data-testid="hist-toggle" className={`ft-btn ${open === "history" ? "ft-btn-primary" : ""}`} onClick={() => toggle("history")}><History size={14} /> История версий</button>
+        <button data-testid="phrase-toggle" className={`ft-btn ${open === "phrase" ? "ft-btn-primary" : ""}`} onClick={() => toggle("phrase")}><Lock size={14} /> Сменить фразу</button>
+        <button data-testid="cloud-reset" className="ft-btn ft-btn-danger" onClick={reset}><Trash2 size={14} /> Удалить облачные данные</button>
+      </div>
+      {note && <div className={`ft-import-msg ${note.ok ? "ok" : "error"}`} data-testid="tools-note">{note.text}</div>}
+      {open === "history" && (
+        <div>
+          <div className="ft-help">Здесь версии, которые были заменены более новыми. Обновляется само: последние 2 часа — все версии, дальше — по одной на день, хранится до 60 дней. Если нужная версия не расшифровывается — она сохранена под прежней парольной фразой.</div>
+          {busy && !list && <div className="ft-muted-cell">Загружаю…</div>}
+          {list && list.length === 0 && <div className="ft-muted-cell">Пока нет сохранённых версий — они появятся после первых изменений.</div>}
+          {list && list.slice(0, 40).map((h) => (
+            <div className="ft-history-row" key={h.id} data-testid="hist-item">
+              <span>{new Date(h.saved_at).toLocaleString("ru-RU")} <span className="ft-muted-cell">· устройство …{String(h.client_id || "?").slice(-4)}</span></span>
+              <button data-testid="hist-restore" className="ft-btn" disabled={busy} onClick={() => restore(h)}>Восстановить</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {open === "phrase" && (
+        <div>
+          <div className="ft-help">Данные в облаке будут перешифрованы новой фразой. Фразу на других устройствах придётся ввести заново, а история версий очистится (старые версии зашифрованы прежней фразой).</div>
+          <div className="ft-form-row wrap">
+            <Field label="Текущая фраза"><input data-testid="phrase-old" type="password" value={ph.oldPass} onChange={(e) => setPh({ ...ph, oldPass: e.target.value })} /></Field>
+            <Field label="Новая фраза (от 8 символов)"><input data-testid="phrase-new" type="password" value={ph.newPass} onChange={(e) => setPh({ ...ph, newPass: e.target.value })} /></Field>
+            <Field label="Повторите новую"><input data-testid="phrase-new2" type="password" value={ph.newPass2} onChange={(e) => setPh({ ...ph, newPass2: e.target.value })} /></Field>
+            <button data-testid="phrase-change" className="ft-btn ft-btn-primary" disabled={busy} onClick={changePhrase}>Сменить</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -784,18 +976,19 @@ function CloudSyncCard({ sync }) {
           <div className={`ft-cloud-summary ${sync.status}`} data-testid="cloud-status">
             {m.cfg.email} · {CLOUD_STATUS_LABEL[sync.status] || "Облако: подключено"} · последняя синхронизация: {m.lastSyncAt ? new Date(m.lastSyncAt).toLocaleString("ru-RU") : "—"}
           </div>
-          {sync.status === "needpass" && (
+          {(sync.status === "needpass" || sync.status === "badpass") && (
             <div className="ft-form-row">
               <Field label="Парольная фраза шифрования">
                 <input type="password" data-testid="cloud-unlock-pass" value={unlockPass} onChange={(e) => setUnlockPass(e.target.value)} />
               </Field>
-              <button className="ft-btn ft-btn-primary" onClick={() => sync.unlock(unlockPass)}>Разблокировать</button>
+              <button data-testid="cloud-unlock" className="ft-btn ft-btn-primary" onClick={() => sync.unlock(unlockPass)}>Разблокировать</button>
             </div>
           )}
           <div className="ft-form-row">
             <button data-testid="cloud-sync" className="ft-btn ft-btn-primary" onClick={() => sync.syncNow()}><RefreshCw size={14} /> Синхронизировать сейчас</button>
             <button data-testid="cloud-logout" className="ft-btn" onClick={sync.signOut}>Выйти</button>
           </div>
+          <CloudToolsPanel sync={sync} />
         </>
       ) : (
         <>
@@ -902,7 +1095,7 @@ function FinanceApp() {
     setHistoryLen(historyRef.current.length);
     setData(obj);
   }, []);
-  const sync = useCloudSync({ data, loaded, applyRemote });
+  const sync = useCloudSync({ data, loaded, applyRemote, restoreLocal: (obj) => update(() => obj) });
 
   /* -- keyboard shortcuts (по коду клавиши — работают и в русской раскладке) -- */
   useEffect(() => {
@@ -1537,7 +1730,7 @@ function Dashboard({ data }) {
       {holdings.length > 0 && (
         <Card>
           <div className="ft-card-title">Портфель ценных бумаг</div>
-          <table className="ft-table">
+          <div className="ft-table-scroll"><table className="ft-table">
             <thead>
               <tr>
                 <th>Бумага</th><th>Кол-во</th><th>Ср. цена</th><th>Тек. цена</th><th>Текущая сумма</th><th>Отклонение</th>
@@ -1555,7 +1748,7 @@ function Dashboard({ data }) {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         </Card>
       )}
 
@@ -2569,6 +2762,7 @@ function InvestTab({ data, update, onRemove }) {
   });
   const [moexStatus, setMoexStatus] = useState(null); // { loading, results: [{name, ticker, ok, price?, error?}] }
   const [showRecommendations, setShowRecommendations] = useState(true);
+  const [isNewSecurity, setIsNewSecurity] = useState(false);
 
   const addTx = () => {
     if (!form.name || !form.qty || !form.price) return;
@@ -2607,6 +2801,24 @@ function InvestTab({ data, update, onRemove }) {
     return d;
   });
   const setInvestGoal = (val) => update((d) => { d.settings.investGoal = val === "" ? 0 : Number(val); return d; });
+
+  const heldNames = holdings.filter((h) => h.qty > 0).map((h) => h.name);
+  const knownNames = Array.from(new Set(data.investTx.map((t) => t.name)));
+  const pickable = form.type === "Продажа" ? heldNames : [...heldNames, ...knownNames.filter((n) => !heldNames.includes(n))];
+  const newMode = (isNewSecurity && form.type === "Покупка") || pickable.length === 0;
+  const selectSecurity = (value) => {
+    if (value === "__new__") { setIsNewSecurity(true); setForm({ ...form, name: "", ticker: "" }); return; }
+    setIsNewSecurity(false);
+    if (!value) { setForm({ ...form, name: "", ticker: "" }); return; }
+    const h = holdings.find((x) => x.name === value);
+    const last = [...data.investTx].filter((t) => t.name === value).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+    setForm({
+      ...form, name: value,
+      ticker: (h && h.ticker) || (last && last.ticker) || "",
+      assetType: (h && h.assetType) || (last && last.assetType) || form.assetType,
+      account: last && data.settings.accounts.includes(last.account) ? last.account : form.account,
+    });
+  };
 
   const tickerHoldings = holdings.filter((h) => h.assetType === "Акция" && h.ticker);
   const stocksWithoutTicker = holdings.filter((h) => h.assetType === "Акция" && !h.ticker);
@@ -2731,13 +2943,18 @@ function InvestTab({ data, update, onRemove }) {
             </select>
           </Field>
           <Field label="Бумага">
-            <input type="text" placeholder="Название" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <select data-testid="inv-pick" value={newMode ? "__new__" : (pickable.includes(form.name) ? form.name : "")} onChange={(e) => selectSecurity(e.target.value)}>
+              {!newMode && <option value="">Выберите бумагу…</option>}
+              {pickable.map((n) => <option key={n} value={n}>{n}{heldNames.includes(n) ? "" : " (нет в портфеле)"}</option>)}
+              {form.type === "Покупка" && <option value="__new__">＋ Новая бумага…</option>}
+            </select>
+            {newMode && <input data-testid="inv-name" type="text" placeholder="Название новой бумаги" style={{ marginTop: 6 }} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />}
           </Field>
           <Field label="Тикер MOEX (для акций)">
-            <input type="text" placeholder="SBER" value={form.ticker} onChange={(e) => setForm({ ...form, ticker: e.target.value.toUpperCase() })} />
+            <input data-testid="inv-ticker" type="text" placeholder="SBER" disabled={!newMode && !!form.name} value={form.ticker} onChange={(e) => setForm({ ...form, ticker: e.target.value.toUpperCase() })} />
           </Field>
           <Field label="Тип бумаги">
-            <select value={form.assetType} onChange={(e) => setForm({ ...form, assetType: e.target.value })}>
+            <select data-testid="inv-type" disabled={!newMode && !!form.name} value={form.assetType} onChange={(e) => setForm({ ...form, assetType: e.target.value })}>
               {data.settings.assetTypes.map((a) => <option key={a} value={a}>{a}</option>)}
             </select>
           </Field>
@@ -4379,6 +4596,10 @@ function Style() {
         --negative: #d97b6e;
       }
       .ft-root * { box-sizing: border-box; }
+      .ft-root { overflow-x: clip; }
+      .ft-main, .ft-content, .ft-stack { min-width: 0; max-width: 100%; }
+      .ft-card { min-width: 0; }
+      .ft-table-scroll { -webkit-overflow-scrolling: touch; max-width: 100%; }
       .ft-loading { padding: 40px; color: var(--muted); font-family: 'IBM Plex Mono', monospace; }
 
       .ft-sidebar {
@@ -4392,6 +4613,10 @@ function Style() {
         position: sticky;
         top: 0;
         height: 100vh;
+        height: 100dvh;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
       }
       .ft-brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 22px; color: var(--accent); position: relative; }
       .ft-brand-title { font-family: 'Fraunces', serif; font-size: 17px; color: var(--text); line-height: 1.1; }
@@ -4529,6 +4754,9 @@ function Style() {
       .ft-cloud-line.synced { color: var(--positive); }
       .ft-cloud-line.dirty, .ft-cloud-line.offline, .ft-cloud-line.syncing { color: var(--accent); }
       .ft-cloud-line.conflict, .ft-cloud-line.auth, .ft-cloud-line.badpass, .ft-cloud-line.error, .ft-cloud-line.needpass { color: var(--negative); }
+      .ft-cloud-tools { margin-top: 16px; border-top: 1px solid var(--grid); padding-top: 14px; }
+      .ft-cloud-tools-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+      .ft-history-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--grid); font-size: 13px; }
       .ft-cloud-summary { font-size: 12.5px; color: var(--muted); margin-bottom: 12px; }
       .ft-cloud-summary.synced { color: var(--positive); }
       .ft-modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px; }
@@ -4584,9 +4812,9 @@ function Style() {
       }
       .ft-help { font-size: 12.5px; color: var(--muted); margin-bottom: 12px; }
 
-      .ft-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-      .ft-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-      .ft-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+      .ft-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+      .ft-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+      .ft-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
       @media (max-width: 900px) { .ft-grid-4 { grid-template-columns: repeat(2, 1fr); } .ft-grid-3 { grid-template-columns: 1fr; } .ft-grid-2 { grid-template-columns: 1fr; } }
 
       .ft-stat { padding: 16px 18px; }
@@ -4801,7 +5029,7 @@ function Style() {
       .ft-tooltip-row .num { margin-left: auto; font-family: 'IBM Plex Mono', monospace; }
 
       @media (max-width: 860px) {
-        .ft-sidebar { position: fixed; left: 0; top: 0; z-index: 30; transform: translateX(-100%); transition: transform 0.2s; }
+        .ft-sidebar { position: fixed; left: 0; top: 0; z-index: 30; transform: translateX(-100%); transition: transform 0.2s; max-width: 86vw; padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px)); }
         .ft-sidebar.open { transform: translateX(0); }
         .ft-nav-close { display: block; margin-left: auto; }
         .ft-nav-open { display: block; }
