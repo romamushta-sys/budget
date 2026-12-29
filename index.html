@@ -114,6 +114,9 @@ const DEFAULT_DATA = {
     taxRate: 13,
     dividendsAreNet: true,
     incomeCutoffDay: 10,
+    currencies: ["RUB", "USD", "EUR", "CNY"],
+    fxRates: {},
+    fxUpdatedAt: null,
     theme: "ink",
   },
 };
@@ -177,6 +180,30 @@ function incomeEffectivePeriod(dateStr) {
     if (month === 0) { month = 11; year -= 1; } else { month -= 1; }
   }
   return { year, month };
+}
+function currencySymbol(cur) {
+  const map = { RUB: "₽", USD: "$", EUR: "€", CNY: "¥", GBP: "£", HKD: "HK$", KZT: "₸", TRY: "₺" };
+  return map[cur || "RUB"] || cur;
+}
+function fmtPrice(n, cur) {
+  const v = Number(n) || 0;
+  const abs = Math.abs(v);
+  const digits = abs < 10 ? 4 : abs < 10000 ? 2 : 0;
+  return v.toLocaleString("ru-RU", { maximumFractionDigits: digits }) + " " + currencySymbol(cur);
+}
+function fmtCur(n, cur) {
+  const v = Number(n) || 0;
+  return v.toLocaleString("ru-RU", { maximumFractionDigits: (cur || "RUB") === "RUB" ? 0 : 2 }) + " " + currencySymbol(cur);
+}
+function txFx(tx, rates) {
+  const cur = tx.currency || "RUB";
+  if (cur === "RUB") return 1;
+  if (Number(tx.fxRate) > 0) return Number(tx.fxRate);
+  const r = Number((rates || {})[cur]);
+  return r > 0 ? r : 1;
+}
+function txRub(tx, rates) {
+  return Number(tx.qty || 0) * Number(tx.price || 0) * txFx(tx, rates);
 }
 function nextId(arr) {
   return arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
@@ -278,32 +305,14 @@ function exportToExcel(data) {
     .sort((a, b) => (a.date < b.date ? -1 : 1))
     .map((tx) => ({
       "Дата": tx.date, "Тип": tx.type, "Счёт": tx.account, "Бумага": tx.name, "Тикер": tx.ticker || "", "Тип бумаги": tx.assetType,
-      "Количество": tx.qty, "Цена": tx.price, "Сумма": tx.qty * tx.price, "Комментарий": tx.comment || "",
+      "Количество": tx.qty, "Валюта": tx.currency || "RUB", "Цена": tx.price, "Курс к ₽": txFx(tx, data.settings.fxRates), "Сумма (в валюте)": tx.qty * tx.price, "Сумма, ₽": txRub(tx, data.settings.fxRates), "Комментарий": tx.comment || "",
     }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(investRows), "Инвестиции");
 
-  const map = {};
-  data.investTx.forEach((tx) => {
-    const key = tx.name || "—";
-    if (!map[key]) map[key] = { name: key, assetType: tx.assetType, ticker: "", qty: 0, cost: 0 };
-    if (tx.ticker) map[key].ticker = tx.ticker;
-    const qty = Number(tx.qty || 0);
-    const sum = qty * Number(tx.price || 0);
-    if (tx.type === "Покупка") { map[key].qty += qty; map[key].cost += sum; }
-    else { map[key].qty -= qty; map[key].cost -= sum; }
-  });
-  const holdingsRows = Object.values(map)
-    .filter((h) => Math.abs(h.qty) > 1e-9 || Math.abs(h.cost) > 1e-9)
-    .map((h) => {
-      const ticker = (data.tickers && data.tickers[h.name]) || h.ticker;
-      const avgPrice = h.qty ? h.cost / h.qty : 0;
-      const currentPrice = data.currentPrices[h.name] != null ? Number(data.currentPrices[h.name]) : avgPrice;
-      return {
-        "Бумага": h.name, "Тикер": ticker, "Тип": h.assetType, "Количество": h.qty, "Ср. цена": avgPrice,
-        "Сумма покупки": h.cost, "Тек. цена": currentPrice, "Текущая сумма": h.qty * currentPrice,
-        "Отклонение": h.qty * currentPrice - h.cost,
-      };
-    });
+  const holdingsRows = computeHoldings(data).map((h) => ({
+    "Бумага": h.name, "Тикер": h.ticker, "Тип": h.assetType, "Валюта": h.currency, "Количество": h.qty, "Ср. цена": h.avgPrice,
+    "Сумма покупки, ₽": h.cost, "Тек. цена": h.currentPrice, "Курс к ₽": h.rate, "Текущая сумма, ₽": h.currentValue, "Отклонение, ₽": h.deviation,
+  }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(holdingsRows), "Мои бумаги");
 
   const debtRows = data.personalDebts.map((x) => ({
@@ -1324,7 +1333,7 @@ function SearchOverlay({ data, onClose, onJump }) {
     });
     data.investTx.forEach((tx) => {
       const hay = `${tx.name} ${tx.ticker || ""} ${tx.account} ${tx.assetType} ${tx.comment || ""}`.toLowerCase();
-      if (hay.includes(q)) out.push({ tab: "invest", tabLabel: "Инвестиции", date: tx.date, title: tx.name, sub: `${tx.type} · ${tx.account}`, amount: Number(tx.qty) * Number(tx.price), tone: tx.type === "Покупка" ? "negative" : "positive" });
+      if (hay.includes(q)) out.push({ tab: "invest", tabLabel: "Инвестиции", date: tx.date, title: tx.name, sub: `${tx.type} · ${tx.account}`, amount: txRub(tx, data.settings.fxRates), tone: tx.type === "Покупка" ? "negative" : "positive" });
     });
     data.personalDebts.forEach((d) => {
       const hay = `${d.person} ${d.comment || ""}`.toLowerCase();
@@ -1412,7 +1421,7 @@ function useInvestPlanFact(data, incomeRows) {
       const plan = planBase / (investPlanDivisor || 1);
       const fact = data.investTx
         .filter((tx) => txYear(tx.date) === data.year && monthIndex(tx.date) === mi && tx.type === "Покупка")
-        .reduce((s, tx) => s + Number(tx.qty || 0) * Number(tx.price || 0), 0);
+        .reduce((s, tx) => s + txRub(tx, data.settings.fxRates), 0);
       return { month: m, monthShort: MONTHS_SHORT[mi], plan, fact, pct: plan ? fact / plan : 0 };
     });
   }, [data.investTx, data.settings, incomeRows, data.year]);
@@ -1464,28 +1473,39 @@ function useDepositTotals(accounts) {
   }, [accounts]);
 }
 
-function useHoldings(data) {
-  return useMemo(() => {
-    const map = {};
-    data.investTx.forEach((tx) => {
-      const key = tx.name || "—";
-      if (!map[key]) map[key] = { name: key, assetType: tx.assetType, ticker: "", qty: 0, cost: 0 };
-      if (tx.ticker) map[key].ticker = tx.ticker;
-      const qty = Number(tx.qty || 0);
-      const sum = qty * Number(tx.price || 0);
-      if (tx.type === "Покупка") { map[key].qty += qty; map[key].cost += sum; }
-      else { map[key].qty -= qty; map[key].cost -= sum; }
+function computeHoldings(data) {
+  const rates = (data.settings && data.settings.fxRates) || {};
+  const map = {};
+  data.investTx.forEach((tx) => {
+    const key = tx.name || "—";
+    const cur = tx.currency || "RUB";
+    if (!map[key]) map[key] = { name: key, assetType: tx.assetType, ticker: "", currency: cur, qty: 0, cost: 0, costNative: 0, lastFx: null };
+    const h = map[key];
+    h.currency = cur;
+    if (tx.ticker) h.ticker = tx.ticker;
+    const qty = Number(tx.qty || 0);
+    const native = qty * Number(tx.price || 0);
+    const fx = txFx(tx, rates);
+    if (cur !== "RUB" && Number(tx.fxRate) > 0) h.lastFx = Number(tx.fxRate);
+    if (tx.type === "Покупка") { h.qty += qty; h.cost += native * fx; h.costNative += native; }
+    else { h.qty -= qty; h.cost -= native * fx; h.costNative -= native; }
+  });
+  return Object.values(map)
+    .filter((h) => Math.abs(h.qty) > 1e-9 || Math.abs(h.cost) > 1e-9)
+    .map((h) => {
+      const ticker = (data.tickers && data.tickers[h.name]) || h.ticker;
+      const listed = Number(rates[h.currency]) > 0 ? Number(rates[h.currency]) : null;
+      const rate = h.currency === "RUB" ? 1 : listed || h.lastFx || 1;
+      const rateMissing = h.currency !== "RUB" && !listed;
+      const avgPrice = h.qty ? h.costNative / h.qty : 0;
+      const currentPrice = data.currentPrices[h.name] != null ? Number(data.currentPrices[h.name]) : avgPrice;
+      const currentValue = h.qty * currentPrice * rate;
+      return { ...h, ticker, rate, rateMissing, avgPrice, currentPrice, currentValue, deviation: currentValue - h.cost };
     });
-    return Object.values(map)
-      .filter((h) => Math.abs(h.qty) > 1e-9 || Math.abs(h.cost) > 1e-9)
-      .map((h) => {
-        const ticker = (data.tickers && data.tickers[h.name]) || h.ticker;
-        const avgPrice = h.qty ? h.cost / h.qty : 0;
-        const currentPrice = data.currentPrices[h.name] != null ? Number(data.currentPrices[h.name]) : avgPrice;
-        const currentValue = h.qty * currentPrice;
-        return { ...h, ticker, avgPrice, currentPrice, currentValue, deviation: currentValue - h.cost };
-      });
-  }, [data.investTx, data.currentPrices, data.tickers]);
+}
+
+function useHoldings(data) {
+  return useMemo(() => computeHoldings(data), [data.investTx, data.currentPrices, data.tickers, data.settings.fxRates]);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1493,6 +1513,45 @@ function useHoldings(data) {
 /* ---------------------------------------------------------------------- */
 
 
+
+function computeFinancialScore({ depositBal, avgMonthlyIncome, cardMatrix, holdings, totalValue, pace }) {
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+
+  const monthsCovered = avgMonthlyIncome > 0 ? depositBal / avgMonthlyIncome : null;
+  const reservePoints = monthsCovered == null ? 12.5 : clamp(monthsCovered / 6) * 25;
+
+  const totalLimit = cardMatrix.reduce((s, c) => s + (c.limit || 0), 0);
+  const totalUsed = cardMatrix.reduce((s, c) => s + (c.used < 0 ? -c.used : 0), 0);
+  const utilization = totalLimit > 0 ? totalUsed / totalLimit : 0;
+  const debtPoints = totalLimit > 0 ? clamp(1 - utilization) * 25 : 25;
+
+  const positive = holdings.filter((h) => h.currentValue > 0);
+  const topShare = totalValue > 0 && positive.length ? Math.max(...positive.map((h) => h.currentValue / totalValue)) : null;
+  const diversificationPoints = topShare == null ? 12.5 : clamp(1 - topShare) * 25;
+
+  const pacePoints = pace == null ? 12.5 : clamp(pace) * 25;
+
+  const total = Math.round(reservePoints + debtPoints + diversificationPoints + pacePoints);
+  let label, tone;
+  if (total >= 80) { label = "Отлично"; tone = "positive"; }
+  else if (total >= 60) { label = "Хорошо"; tone = "positive"; }
+  else if (total >= 40) { label = "Средне"; tone = ""; }
+  else { label = "Стоит обратить внимание"; tone = "negative"; }
+
+  return {
+    total, label, tone,
+    parts: [
+      { name: "Подушка на вкладах", points: Math.round(reservePoints),
+        detail: monthsCovered == null ? "нет данных о доходах — оценка нейтральная" : `${monthsCovered.toFixed(1)} мес. среднего дохода (ориентир — 6)` },
+      { name: "Закредитованность по картам", points: Math.round(debtPoints),
+        detail: totalLimit > 0 ? `использовано ${fmtPct(utilization)} лимитов: ${fmt(totalUsed)} из ${fmt(totalLimit)}` : "лимиты карт не заданы" },
+      { name: "Диверсификация портфеля", points: Math.round(diversificationPoints),
+        detail: topShare == null ? "портфеля нет — оценка нейтральная" : `крупнейшая позиция — ${fmtPct(topShare)} портфеля` },
+      { name: "Темп выполнения плана дохода", points: Math.round(pacePoints),
+        detail: pace == null ? "плана на год нет или год не идёт — оценка нейтральная" : `${fmtPct(pace)} от ожидаемого к этому моменту` },
+    ],
+  };
+}
 
 function Dashboard({ data }) {
   const { rows: incomeRows, totals } = useIncomeMatrix(data);
@@ -1530,6 +1589,10 @@ function Dashboard({ data }) {
   const iOwe = data.personalDebts.filter((d) => d.direction === "i_owe" && !d.settled).reduce((s, d) => s + d.amount, 0);
   const hasDebts = owedToMe > 0 || iOwe > 0;
 
+  const monthsWithIncome = incomeRows.filter((r) => r.total > 0).length;
+  const avgMonthlyIncome = monthsWithIncome ? totalIncome / monthsWithIncome : 0;
+  const financialScore = hasAny ? computeFinancialScore({ depositBal, avgMonthlyIncome, cardMatrix, holdings, totalValue: holdingsValue, pace }) : null;
+
   const attentionItems = [];
   const stocksNoTicker = holdings.filter((h) => h.assetType === "Акция" && !h.ticker);
   if (stocksNoTicker.length) attentionItems.push({ title: "У акций не указан тикер", text: `${stocksNoTicker.map((h) => h.name).join(", ")} — цены с MOEX по ним не обновятся (вкладка «Инвестиции»).` });
@@ -1539,6 +1602,8 @@ function Dashboard({ data }) {
     return !bd || !bd.paymentsPerYear || !bd.nextPaymentDate || (!bd.floating && bd.couponAmount == null);
   });
   if (bondsNoParams.length) attentionItems.push({ title: "Не заданы условия купонов", text: `${bondsNoParams.map((h) => h.name).join(", ")} — заполните на вкладке «Выплаты», иначе их купоны не попадут в график.` });
+  const missingRates = [...new Set(holdings.filter((h) => h.rateMissing).map((h) => h.currency))];
+  if (missingRates.length) attentionItems.push({ title: "Не задан курс валюты", text: `${missingRates.join(", ")} — стоимость бумаг в этих валютах пересчитана неточно. Задайте курс в «Настройки → Валюты и курсы».` });
   const overdueCount = data.personalDebts.filter((d) => !d.settled && d.dueDate && d.dueDate < todayStr()).length;
   if (overdueCount) attentionItems.push({ title: "Просрочены личные долги", text: `Записей: ${overdueCount} (вкладка «Личные долги»).` });
   const backupDays = data.lastBackupAt ? Math.floor((Date.now() - new Date(data.lastBackupAt).getTime()) / 86400000) : null;
@@ -1605,6 +1670,34 @@ function Dashboard({ data }) {
         <div className="ft-highlight-label">Чистая позиция (вклад + портфель − долги)</div>
         <div className="ft-highlight-value">{fmt(netWorth)}</div>
       </Card>
+
+      {financialScore && (
+        <Card>
+          <div className="ft-card-title-row">
+            <div className="ft-card-title">Анализ финансового состояния</div>
+            <ShieldCheck size={16} strokeWidth={1.75} className="ft-stat-icon" />
+          </div>
+          <div className="ft-score-layout" data-testid="fin-score">
+            <div className="ft-score-circle">
+              <div className={`ft-score-number ${financialScore.tone}`}>{financialScore.total}</div>
+              <div className="ft-score-max">/ 100</div>
+            </div>
+            <div className="ft-score-details">
+              <div className={`ft-score-label ${financialScore.tone}`}>{financialScore.label}</div>
+              <div className="ft-score-parts">
+                {financialScore.parts.map((p) => (
+                  <div key={p.name} className="ft-score-part">
+                    <div className="ft-score-part-head"><span>{p.name}</span><span className="ft-score-part-value">{p.points}/25</span></div>
+                    <ProgressBar value={p.points / 25} />
+                    <div className="ft-score-part-detail">{p.detail}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className="ft-help">Условная оценка по вашим же цифрам, а не финансовая рекомендация. Подушка считается в среднемесячных доходах (расходы в приложении не ведутся), закредитованность — по лимитам карт, диверсификация — по доле крупнейшей позиции портфеля.</div>
+        </Card>
+      )}
 
       {attentionItems.length > 0 && (
         <Card>
@@ -1741,9 +1834,9 @@ function Dashboard({ data }) {
                 <tr key={h.name}>
                   <td>{h.name}</td>
                   <td className="num">{h.qty.toLocaleString("ru-RU")}</td>
-                  <td className="num">{fmt(h.avgPrice)}</td>
-                  <td className="num">{fmt(h.currentPrice)}</td>
-                  <td className="num">{fmt(h.currentValue)}</td>
+                  <td className="num">{fmtPrice(h.avgPrice, h.currency)}</td>
+                  <td className="num">{fmtPrice(h.currentPrice, h.currency)}</td>
+                  <td className="num">{fmt(h.currentValue)}{h.rateMissing && <div className="ft-overdue">нет курса {h.currency}</div>}</td>
                   <td className={`num ${h.deviation >= 0 ? "positive" : "negative"}`}>{fmtSigned(h.deviation)}</td>
                 </tr>
               ))}
@@ -2758,7 +2851,7 @@ function InvestTab({ data, update, onRemove }) {
   const depositTotals = useDepositTotals(depositAccounts);
   const [form, setForm] = useState({
     date: todayStr(), type: "Покупка", account: data.settings.accounts[0] || "",
-    name: "", ticker: "", assetType: data.settings.assetTypes[0] || "", qty: "", price: "", comment: "",
+    name: "", ticker: "", assetType: data.settings.assetTypes[0] || "", qty: "", price: "", comment: "", currency: "RUB", fxRate: "",
   });
   const [moexStatus, setMoexStatus] = useState(null); // { loading, results: [{name, ticker, ok, price?, error?}] }
   const [showRecommendations, setShowRecommendations] = useState(true);
@@ -2768,8 +2861,10 @@ function InvestTab({ data, update, onRemove }) {
     if (!form.name || !form.qty || !form.price) return;
     const dup = data.investTx.find((t) => t.date === form.date && t.name.toLowerCase() === form.name.toLowerCase() && t.type === form.type && Math.abs(t.qty - Number(form.qty)) < 0.001 && Math.abs(t.price - Number(form.price)) < 0.001);
     if (dup && !confirm(`Похожая операция уже есть: ${form.date}, ${form.type} ${form.name}, ${dup.qty} × ${fmt(dup.price)}.\n\nДобавить всё равно?`)) return;
+    const fxUsed = form.currency === "RUB" ? undefined : (Number(form.fxRate) > 0 ? Number(form.fxRate) : (Number((data.settings.fxRates || {})[form.currency]) || 0));
+    if (form.currency !== "RUB" && !(fxUsed > 0)) { alert(`Укажите курс ${form.currency} к рублю (в поле «Курс» или в «Настройки → Валюты и курсы»).`); return; }
     update((d) => {
-      d.investTx.push({ id: nextId(d.investTx), ...form, ticker: form.ticker.trim().toUpperCase(), qty: Number(form.qty), price: Number(form.price) });
+      d.investTx.push({ id: nextId(d.investTx), ...form, currency: form.currency, fxRate: fxUsed, ticker: form.ticker.trim().toUpperCase(), qty: Number(form.qty), price: Number(form.price) });
       return d;
     });
     setForm({ ...form, name: "", ticker: "", qty: "", price: "", comment: "" });
@@ -2782,6 +2877,7 @@ function InvestTab({ data, update, onRemove }) {
     setEditForm({
       date: tx.date, type: tx.type, account: tx.account, name: tx.name, ticker: tx.ticker || "",
       assetType: tx.assetType, qty: String(tx.qty), price: String(tx.price), comment: tx.comment || "",
+      currency: tx.currency || "RUB", fxRate: tx.fxRate ? String(tx.fxRate) : "",
     });
   };
   const cancelEdit = () => { setEditingId(null); setEditForm(null); };
@@ -2789,7 +2885,7 @@ function InvestTab({ data, update, onRemove }) {
     if (!editForm.name || !editForm.qty || !editForm.price) return;
     update((d) => {
       const item = d.investTx.find((t) => t.id === editingId);
-      if (item) Object.assign(item, { ...editForm, ticker: editForm.ticker.trim().toUpperCase(), qty: Number(editForm.qty), price: Number(editForm.price) });
+      if (item) Object.assign(item, { ...editForm, ticker: editForm.ticker.trim().toUpperCase(), qty: Number(editForm.qty), price: Number(editForm.price), fxRate: editForm.currency === "RUB" ? undefined : (Number(editForm.fxRate) > 0 ? Number(editForm.fxRate) : (Number((d.settings.fxRates || {})[editForm.currency]) || undefined)) });
       return d;
     });
     cancelEdit();
@@ -2815,12 +2911,13 @@ function InvestTab({ data, update, onRemove }) {
     setForm({
       ...form, name: value,
       ticker: (h && h.ticker) || (last && last.ticker) || "",
+      currency: (h && h.currency) || (last && last.currency) || "RUB", fxRate: "",
       assetType: (h && h.assetType) || (last && last.assetType) || form.assetType,
       account: last && data.settings.accounts.includes(last.account) ? last.account : form.account,
     });
   };
 
-  const tickerHoldings = holdings.filter((h) => h.assetType === "Акция" && h.ticker);
+  const tickerHoldings = holdings.filter((h) => h.assetType === "Акция" && h.ticker && h.currency === "RUB");
   const stocksWithoutTicker = holdings.filter((h) => h.assetType === "Акция" && !h.ticker);
 
   const refreshMoexPrices = async () => {
@@ -2961,6 +3058,16 @@ function InvestTab({ data, update, onRemove }) {
           <Field label="Количество">
             <input type="number" placeholder="0" value={form.qty} onChange={(e) => setForm({ ...form, qty: e.target.value })} />
           </Field>
+          <Field label="Валюта">
+            <select data-testid="inv-currency" disabled={!newMode && !!form.name} value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value, fxRate: "" })}>
+              {data.settings.currencies.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </Field>
+          {form.currency !== "RUB" && (
+            <Field label={`Курс ${form.currency} к ₽ на дату сделки`}>
+              <input data-testid="inv-fx" type="number" placeholder={String((data.settings.fxRates || {})[form.currency] || "курс")} value={form.fxRate} onChange={(e) => setForm({ ...form, fxRate: e.target.value })} />
+            </Field>
+          )}
           <Field label="Цена за штуку">
             <input type="number" placeholder="0" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} />
           </Field>
@@ -3080,6 +3187,9 @@ function InvestTab({ data, update, onRemove }) {
             Укажите тикер MOEX в колонке «Тикер» ниже для: {stocksWithoutTicker.map((h) => h.name).join(", ")} — тогда появится кнопка автообновления цен.
           </div>
         )}
+        {holdings.some((h) => h.rateMissing) && (
+          <div className="ft-help ft-overdue">Не задан курс для: {[...new Set(holdings.filter((h) => h.rateMissing).map((h) => h.currency))].join(", ")} — стоимость в рублях посчитана по курсу последней сделки. Задайте курсы в «Настройки → Валюты и курсы».</div>
+        )}
         {moexStatus && !moexStatus.loading && moexStatus.results.some((r) => !r.ok) && (
           <div className="ft-help ft-overdue">
             {moexStatus.results.every((r) => !r.ok) ? "Не удалось получить данные ни по одной бумаге: нет интернета, биржа недоступна или браузер блокирует запрос. Цены можно ввести вручную в колонке «Тек. цена»." : `Не удалось получить цену: ${moexStatus.results.filter((r) => !r.ok).map((r) => `${r.name} (${r.ticker})`).join(", ")}. Проверьте правильность тикера.`}
@@ -3094,7 +3204,7 @@ function InvestTab({ data, update, onRemove }) {
               <tbody>
                 {holdings.map((h) => (
                   <tr key={h.name}>
-                    <td>{h.name}<div className="ft-muted-cell">{h.assetType}</div></td>
+                    <td>{h.name}<div className="ft-muted-cell">{h.assetType}{h.currency !== "RUB" ? ` · ${h.currency}` : ""}</div></td>
                     <td>
                       <input
                         className="ft-inline-input ft-inline-input-ticker"
@@ -3105,7 +3215,7 @@ function InvestTab({ data, update, onRemove }) {
                       />
                     </td>
                     <td className="num">{h.qty.toLocaleString("ru-RU")}</td>
-                    <td className="num">{fmt(h.avgPrice)}</td>
+                    <td className="num">{fmtPrice(h.avgPrice, h.currency)}</td>
                     <td className="num">{fmt(h.cost)}</td>
                     <td className="num">
                       <input
@@ -3116,7 +3226,7 @@ function InvestTab({ data, update, onRemove }) {
                         onChange={(e) => setPrice(h.name, e.target.value)}
                       />
                     </td>
-                    <td className="num">{fmt(h.currentValue)}</td>
+                    <td className="num">{fmt(h.currentValue)}{h.rateMissing && <div className="ft-overdue">нет курса {h.currency}</div>}</td>
                     <td className={`num ${h.deviation >= 0 ? "positive" : "negative"}`}>{fmtSigned(h.deviation)}</td>
                   </tr>
                 ))}
@@ -3163,8 +3273,14 @@ function InvestTab({ data, update, onRemove }) {
                       </select>
                     </td>
                     <td className="num"><input type="number" className="ft-inline-input" value={editForm.qty} onChange={(e) => setEditForm({ ...editForm, qty: e.target.value })} /></td>
-                    <td className="num"><input type="number" className="ft-inline-input" value={editForm.price} onChange={(e) => setEditForm({ ...editForm, price: e.target.value })} /></td>
-                    <td className="num">{fmt(Number(editForm.qty || 0) * Number(editForm.price || 0))}</td>
+                    <td className="num">
+                      <input type="number" className="ft-inline-input" value={editForm.price} onChange={(e) => setEditForm({ ...editForm, price: e.target.value })} />
+                      <select className="ft-inline-select" value={editForm.currency} onChange={(e) => setEditForm({ ...editForm, currency: e.target.value, fxRate: "" })}>
+                        {data.settings.currencies.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                      {editForm.currency !== "RUB" && <input type="number" className="ft-inline-input" placeholder="курс к ₽" value={editForm.fxRate} onChange={(e) => setEditForm({ ...editForm, fxRate: e.target.value })} />}
+                    </td>
+                    <td className="num">{fmtCur(Number(editForm.qty || 0) * Number(editForm.price || 0), editForm.currency)}</td>
                     <td className="ft-row-actions">
                       <button className="ft-icon-btn" onClick={saveEdit}><Check size={15} /></button>
                       <button className="ft-icon-btn" onClick={cancelEdit}><X size={15} /></button>
@@ -3177,8 +3293,8 @@ function InvestTab({ data, update, onRemove }) {
                     <td>{tx.name}</td>
                     <td>{tx.account}</td>
                     <td className="num">{Number(tx.qty).toLocaleString("ru-RU")}</td>
-                    <td className="num">{fmt(tx.price)}</td>
-                    <td className="num">{fmt(tx.qty * tx.price)}</td>
+                    <td className="num">{fmtPrice(tx.price, tx.currency)}</td>
+                    <td className="num">{fmtCur(tx.qty * tx.price, tx.currency)}{(tx.currency || "RUB") !== "RUB" && <div className="ft-muted-cell">≈ {fmt(txRub(tx, data.settings.fxRates))} · курс {txFx(tx, data.settings.fxRates).toLocaleString("ru-RU", { maximumFractionDigits: 4 })}</div>}</td>
                     <td className="ft-row-actions">
                       <button className="ft-icon-btn" onClick={() => startEdit(tx)}><Pencil size={14} /></button>
                       <button className="ft-icon-btn" onClick={() => removeTx(tx.id)}><Trash2 size={15} /></button>
@@ -3738,7 +3854,7 @@ function TaxesTab({ data, update }) {
 
   const suggestedContribution = data.investTx
     .filter((tx) => tx.account === "ИИС" && tx.type === "Покупка" && txYear(tx.date) === data.year)
-    .reduce((s, tx) => s + Number(tx.qty) * Number(tx.price), 0);
+    .reduce((s, tx) => s + txRub(tx, data.settings.fxRates), 0);
   const iisContribution = data.iisContributions[data.year] != null ? data.iisContributions[data.year] : suggestedContribution;
   const setIisContribution = (v) => update((d) => { d.iisContributions[data.year] = v === "" ? undefined : Number(v); return d; });
   const cappedContribution = Math.min(iisContribution || 0, 400000);
@@ -3995,12 +4111,12 @@ function AnalyticsTab({ data }) {
   const netWorthSeries = useMemo(() => {
     let runningInvested = data.investTx
       .filter((tx) => txYear(tx.date) < data.year)
-      .reduce((s, tx) => s + (tx.type === "Покупка" ? Number(tx.qty) * Number(tx.price) : -Number(tx.qty) * Number(tx.price)), 0);
+      .reduce((s, tx) => s + (tx.type === "Покупка" ? txRub(tx, data.settings.fxRates) : -txRub(tx, data.settings.fxRates)), 0);
     let runningDebt = cardMatrix.reduce((s, c) => s + c.opening, 0);
     return MONTHS.map((m, mi) => {
       const investedDelta = data.investTx
         .filter((tx) => txYear(tx.date) === data.year && monthIndex(tx.date) === mi)
-        .reduce((s, tx) => s + (tx.type === "Покупка" ? Number(tx.qty) * Number(tx.price) : -Number(tx.qty) * Number(tx.price)), 0);
+        .reduce((s, tx) => s + (tx.type === "Покупка" ? txRub(tx, data.settings.fxRates) : -txRub(tx, data.settings.fxRates)), 0);
       runningInvested += investedDelta;
       const debtDelta = cardMatrix.reduce((s, c) => s + c.monthly[mi], 0);
       runningDebt += debtDelta;
@@ -4143,7 +4259,7 @@ function YearSummaryTab({ data, update, setYear }) {
   const depositBalance = depositTotals.length ? depositTotals[depositTotals.length - 1].balance : 0;
   const investedCost = data.investTx
     .filter((tx) => txYear(tx.date) <= data.year)
-    .reduce((s, tx) => s + (tx.type === "Покупка" ? Number(tx.qty) * Number(tx.price) : -Number(tx.qty) * Number(tx.price)), 0);
+    .reduce((s, tx) => s + (tx.type === "Покупка" ? txRub(tx, data.settings.fxRates) : -txRub(tx, data.settings.fxRates)), 0);
   const netWorth = depositBalance + investedCost + totalDebt;
 
   const archived = data.archives.find((a) => a.year === data.year);
@@ -4335,6 +4451,26 @@ function TagList({ items, onAdd, onRemove, placeholder }) {
 function SettingsTab({ data, update, sync }) {
   const s = data.settings;
   const fileInputRef = useRef(null);
+  const [fxMsg, setFxMsg] = useState(null);
+  const setFxRate = (code, val) => update((d) => { d.settings.fxRates = { ...(d.settings.fxRates || {}), [code]: val === "" ? undefined : Number(val) }; return d; });
+  const refreshFx = async () => {
+    setFxMsg({ ok: true, text: "Загружаю курсы ЦБ РФ…" });
+    try {
+      const res = await fetch("https://www.cbr-xml-daily.ru/daily_json.js");
+      if (!res.ok) throw new Error("http " + res.status);
+      const json = await res.json();
+      const found = {};
+      (data.settings.currencies || []).filter((c) => c !== "RUB").forEach((c) => {
+        const v = json.Valute && json.Valute[c];
+        if (v && v.Value > 0) found[c] = v.Value / (v.Nominal || 1);
+      });
+      if (!Object.keys(found).length) throw new Error("empty");
+      update((d) => { d.settings.fxRates = { ...(d.settings.fxRates || {}), ...found }; d.settings.fxUpdatedAt = new Date().toISOString(); return d; });
+      setFxMsg({ ok: true, text: `Курсы ЦБ обновлены: ${Object.keys(found).join(", ")}.` });
+    } catch (e) {
+      setFxMsg({ ok: false, text: "Не удалось получить курсы ЦБ (нет интернета, сервис недоступен или браузер блокирует запрос). Введите курсы вручную." });
+    }
+  };
   const [importMsg, setImportMsg] = useState(null);
 
   const addType = (key) => (val) => update((d) => { if (!d.settings[key].includes(val)) d.settings[key].push(val); return d; });
@@ -4486,6 +4622,30 @@ function SettingsTab({ data, update, sync }) {
       <Card>
         <div className="ft-card-title">Категории трат по картам</div>
         <TagList items={s.cardCategories || []} onAdd={addType("cardCategories")} onRemove={removeType("cardCategories")} placeholder="Новая категория" />
+      </Card>
+
+      <Card>
+        <div className="ft-card-title">Валюты и курсы</div>
+        <div className="ft-help">Операции по бумагам можно вводить в любой из этих валют. Курс (рублей за 1 единицу) нужен, чтобы пересчитать стоимость портфеля в рубли. В самой операции курс на дату сделки запоминается отдельно — поэтому в отклонении виден и эффект изменения курса.</div>
+        <TagList items={s.currencies || []} onAdd={(v) => addType("currencies")(v.trim().toUpperCase())} onRemove={(v) => { if (v !== "RUB") removeType("currencies")(v); }} placeholder="Код валюты, например HKD" />
+        <div className="ft-table-scroll">
+          <table className="ft-table">
+            <thead><tr><th>Валюта</th><th className="num">Курс, ₽ за 1</th></tr></thead>
+            <tbody>
+              {(s.currencies || []).filter((c) => c !== "RUB").map((c) => (
+                <tr key={c}>
+                  <td>{c}</td>
+                  <td className="num"><input data-testid={`fx-${c}`} className="ft-inline-input" type="number" value={(s.fxRates || {})[c] ?? ""} placeholder="0" onChange={(e) => setFxRate(c, e.target.value)} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="ft-form-row" style={{ marginTop: 12 }}>
+          <button data-testid="fx-refresh" className="ft-btn" onClick={refreshFx}><RefreshCw size={14} /> Обновить курсы ЦБ РФ</button>
+          {s.fxUpdatedAt && <span className="ft-muted-cell">обновлено: {new Date(s.fxUpdatedAt).toLocaleString("ru-RU")}</span>}
+        </div>
+        {fxMsg && <div className={`ft-import-msg ${fxMsg.ok ? "ok" : "error"}`} data-testid="fx-msg">{fxMsg.text}</div>}
       </Card>
 
       <Card>
@@ -4743,9 +4903,10 @@ function Style() {
       .ft-score-label.positive { color: var(--positive); }
       .ft-score-label.negative { color: var(--negative); }
       .ft-score-parts { display: flex; flex-direction: column; gap: 8px; }
-      .ft-score-part { display: grid; grid-template-columns: 160px 1fr 40px; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
-      .ft-score-part-value { font-family: 'IBM Plex Mono', monospace; text-align: right; }
-      @media (max-width: 600px) { .ft-score-part { grid-template-columns: 1fr; } }
+      .ft-score-part { display: flex; flex-direction: column; gap: 5px; }
+      .ft-score-part-head { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--text); }
+      .ft-score-part-value { font-family: 'IBM Plex Mono', monospace; color: var(--muted); }
+      .ft-score-part-detail { font-size: 11.5px; color: var(--muted); }
       .ft-backup-status {
         display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 8px 10px;
         border-radius: 6px; margin-bottom: 12px; width: fit-content;
