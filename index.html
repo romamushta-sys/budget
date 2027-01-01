@@ -241,6 +241,22 @@ function computeCash(data) {
     .sort((a, b) => (a.account === b.account ? (a.currency < b.currency ? -1 : 1) : (a.account < b.account ? -1 : 1)));
   return { enabled: true, from, rows, totalRub: rows.reduce((s, r) => s + r.rub, 0), missingRates: [...new Set(rows.filter((r) => r.rateMissing).map((r) => r.currency))] };
 }
+function dividendFrequency(dd) {
+  const n = Number(dd && dd.paymentsPerYear);
+  return n > 0 ? n : 1;
+}
+/* Выплаты по бумаге за календарный год: если для года есть явные платежи — только они, иначе правило «сумма × частота от даты». */
+function dividendDatesForYear(dd, year) {
+  if (!dd) return [];
+  const explicit = (dd.payments || [])
+    .filter((p) => p && p.date && String(p.date).slice(0, 4) === String(year) && Number(p.amountPerShare) > 0)
+    .map((p) => ({ date: p.date, amountPerShare: Number(p.amountPerShare) }))
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (explicit.length) return explicit;
+  if (!(Number(dd.amountPerShare) > 0) || !dd.nextPaymentDate) return [];
+  return generateYearSchedule(dd.nextPaymentDate, Math.round(12 / dividendFrequency(dd)), year, null)
+    .map((date) => ({ date, amountPerShare: Number(dd.amountPerShare) }));
+}
 function nextId(arr) {
   return arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
 }
@@ -359,6 +375,9 @@ function exportToExcel(data) {
   const snapRows = [...data.portfolioSnapshots].sort((a, b) => (a.date < b.date ? -1 : 1)).map((x) => ({ "Дата": x.date, "Стоимость портфеля": x.value }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(snapRows), "История портфеля");
 
+  const divRows = [];
+  Object.entries(data.dividendDetails || {}).forEach(([name, dd]) => (dd.payments || []).forEach((p) => divRows.push({ "Бумага": name, "Дата": p.date, "Дивиденд на 1 акцию": p.amountPerShare })));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(divRows), "График дивидендов");
   const cashState = computeCash(data);
   const cashRows = (data.cashTx || []).slice().sort((a, b) => (a.date < b.date ? -1 : 1)).map((c) => ({ "Дата": c.date, "Счёт": c.account, "Валюта": c.currency, "Тип": c.type, "Сумма": c.amount, "Комментарий": c.comment || "" }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cashRows), "Деньги (операции)");
@@ -1673,11 +1692,11 @@ function Dashboard({ data }) {
   });
   holdings.filter((h) => h.assetType === "Акция" && h.qty > 0).forEach((h) => {
     const dd = data.dividendDetails[h.name];
-    if (!dd || !dd.amountPerShare || !dd.paymentsPerYear || !dd.nextPaymentDate) return;
-    const interval = Math.round(12 / dd.paymentsPerYear);
-    generateSchedule(dd.nextPaymentDate, interval, null, 4)
-      .filter((date) => date <= in14Days)
-      .forEach((date) => upcomingPayments.push({ date, label: `Дивиденд: ${data.tickers[h.name] || h.name}`, amount: dd.amountPerShare * h.qty * currencyRate(data, h.currency), tone: "positive" }));
+    if (!dd) return;
+    const y0 = Number(todayStamp.slice(0, 4));
+    [y0, y0 + 1].forEach((y) => dividendDatesForYear(dd, y).forEach(({ date, amountPerShare }) => {
+      if (date >= todayStamp && date <= in14Days) upcomingPayments.push({ date, label: `Дивиденд: ${data.tickers[h.name] || h.name}`, amount: amountPerShare * h.qty * currencyRate(data, h.currency), tone: "positive" });
+    }));
   });
 
   const upcomingEvents = [
@@ -3648,6 +3667,9 @@ function PaymentsTab({ data, update }) {
   // Include instruments that used to be held but were later sold, so coupons/dividends actually
   // received while they were held stay in this year's totals — их будущие выплаты не считаются,
   // так как qtyHeldAtDate для будущих дат вернёт 0 после полной продажи.
+  const [divStock, setDivStock] = useState("");
+  const [divForm, setDivForm] = useState({ date: "", amount: "" });
+  const divSel = stocks.some((h) => h.name === divStock) ? divStock : (stocks[0] ? stocks[0].name : "");
   const curOf = (name) => lastTxCurrency(data.investTx, name);
   const rateOf = (name) => currencyRate(data, curOf(name));
   const bondNames = Array.from(new Set([...bonds.map((h) => h.name), ...Object.keys(data.bondDetails)]));
@@ -3668,6 +3690,19 @@ function PaymentsTab({ data, update }) {
     if (!d.bondDetails[name].couponOverrides) d.bondDetails[name].couponOverrides = {};
     if (value === "" || value == null) delete d.bondDetails[name].couponOverrides[date];
     else d.bondDetails[name].couponOverrides[date] = Number(value);
+    return d;
+  });
+  const addDividendPayment = (name, date, amount) => update((d) => {
+    if (!d.dividendDetails[name]) d.dividendDetails[name] = {};
+    const dd = d.dividendDetails[name];
+    dd.payments = (dd.payments || []).filter((p) => p.date !== date);
+    dd.payments.push({ date, amountPerShare: Number(amount) });
+    dd.payments.sort((a, b) => (a.date < b.date ? -1 : 1));
+    return d;
+  });
+  const removeDividendPayment = (name, date) => update((d) => {
+    const dd = d.dividendDetails[name];
+    if (dd) dd.payments = (dd.payments || []).filter((p) => p.date !== date);
     return d;
   });
   const setDividendField = (name, field, value) => update((d) => {
@@ -3694,16 +3729,18 @@ function PaymentsTab({ data, update }) {
   });
 
   const dividendPayments = [];
+  const nowYear = Number(today.slice(0, 4));
+  const windowEnd = addMonths(today, 12);
   stockNames.forEach((name) => {
     const dd = data.dividendDetails[name];
-    if (!dd || !dd.amountPerShare || !dd.paymentsPerYear || !dd.nextPaymentDate) return;
-    const interval = Math.round(12 / dd.paymentsPerYear);
-    const cutoff = addMonths(todayStr(), 12);
-    const dates = generateSchedule(dd.nextPaymentDate, interval, cutoff, 12);
-    dates.forEach((date) => {
-      const qty = qtyHeldAtDate(data.investTx, name, date);
-      if (qty <= 1e-9) return;
-      dividendPayments.push({ date, code: data.tickers[name] || name, currency: curOf(name), amount: dd.amountPerShare * qty, rub: dd.amountPerShare * qty * rateOf(name) });
+    if (!dd) return;
+    [nowYear, nowYear + 1].forEach((y) => {
+      dividendDatesForYear(dd, y).forEach(({ date, amountPerShare }) => {
+        if (date < today || date > windowEnd) return;
+        const qty = qtyHeldAtDate(data.investTx, name, date);
+        if (qty <= 1e-9) return;
+        dividendPayments.push({ date, code: data.tickers[name] || name, currency: curOf(name), amount: amountPerShare * qty, rub: amountPerShare * qty * rateOf(name) });
+      });
     });
   });
 
@@ -3721,10 +3758,6 @@ function PaymentsTab({ data, update }) {
     ? bondDurations.reduce((s, x) => s + x.duration * (x.h.currentValue / durationWeight), 0)
     : null;
 
-  const annualDividendIncome = stocks.reduce((s, h) => {
-    const dd = data.dividendDetails[h.name];
-    return s + (dd?.amountPerShare && dd?.paymentsPerYear ? dd.amountPerShare * h.qty * dd.paymentsPerYear * currencyRate(data, h.currency) : 0);
-  }, 0);
 
   const groupByMonth = (payments) => {
     const groups = {};
@@ -3772,12 +3805,10 @@ function PaymentsTab({ data, update }) {
       .reduce((s, c) => s + (c.rub || 0), 0);
     const dividends = stockNames.reduce((s, name) => {
       const dd = data.dividendDetails[name];
-      if (!dd || !dd.amountPerShare || !dd.paymentsPerYear || !dd.nextPaymentDate) return s;
-      const interval = Math.round(12 / dd.paymentsPerYear);
-      const dates = generateYearSchedule(dd.nextPaymentDate, interval, data.year, null).filter((d) => d.startsWith(monthKey));
-      const monthTotal = dates.reduce((sum, d) => {
-        const qty = qtyHeldAtDate(data.investTx, name, d);
-        return qty > 1e-9 ? sum + dd.amountPerShare * qty * rateOf(name) : sum;
+      if (!dd) return s;
+      const monthTotal = dividendDatesForYear(dd, data.year).filter((p) => p.date.startsWith(monthKey)).reduce((sum, p) => {
+        const qty = qtyHeldAtDate(data.investTx, name, p.date);
+        return qty > 1e-9 ? sum + p.amountPerShare * qty * rateOf(name) : sum;
       }, 0);
       return s + monthTotal;
     }, 0);
@@ -3789,6 +3820,7 @@ function PaymentsTab({ data, update }) {
     return { month: m.month, monthShort: m.monthShort, "Накопительно": runningTotal };
   });
   const hasChartData = chartMonths.some((m) => m.total > 0);
+  const annualDividendIncome = chartMonths.reduce((s, m) => s + m["Дивиденды"], 0);
 
   return (
     <div className="ft-stack">
@@ -3909,13 +3941,20 @@ function PaymentsTab({ data, update }) {
         <>
           <SectionTitle title="Дивиденды по акциям" />
           <div className="ft-grid-2">
-            <StatCard label="Ожидаемый годовой дивидендный доход" value={fmt(annualDividendIncome)} icon={Calendar} />
+            <StatCard label={`Дивиденды за ${data.year} год (план)`} value={fmt(annualDividendIncome)} icon={Calendar} />
             <StatCard label="Выплат в ближайшие 12 месяцев" value={fmt(dividendPayments.reduce((s, p) => s + p.rub, 0))} icon={Calendar} />
           </div>
 
           <Card>
             <div className="ft-card-title">Параметры дивидендов</div>
-            <div className="ft-help">Внесите ожидаемый дивиденд на 1 акцию в валюте бумаги — на основе последних выплат компании или собственного прогноза.</div>
+            <div className="ft-help">Внесите ожидаемый дивиденд на 1 акцию в валюте бумаги — на основе последних выплат компании или собственного прогноза. Если «Выплат в год» не указано, считается одна выплата в год. Если выплаты нерегулярные (разные даты и суммы) — задайте их по датам в блоке «График дивидендов по датам» ниже.</div>
+            {(() => {
+              const partial = stocks.filter((h) => {
+                const dd = data.dividendDetails[h.name] || {};
+                return !(dd.payments || []).length && (Number(dd.amountPerShare) > 0) !== !!dd.nextPaymentDate;
+              });
+              return partial.length > 0 ? <div className="ft-help ft-overdue" data-testid="div-incomplete">Заполнено не полностью: {partial.map((h) => h.name).join(", ")} — для учёта нужны и сумма дивиденда, и дата следующей выплаты.</div> : null;
+            })()}
             <div className="ft-table-scroll">
               <table className="ft-table">
                 <thead><tr><th>Бумага</th><th className="num">Дивиденд на акцию</th><th className="num">Выплат в год</th><th>След. выплата</th></tr></thead>
@@ -3934,6 +3973,48 @@ function PaymentsTab({ data, update }) {
                 </tbody>
               </table>
             </div>
+          </Card>
+
+          <Card>
+            <div className="ft-card-title">График дивидендов по датам</div>
+            <div className="ft-help">Если выплаты нерегулярные — например, 4 раза в год с разными датами и суммами, — внесите каждую выплату отдельно: дату и сумму на 1 акцию. Для года, в котором есть хотя бы одна такая выплата, считаются только они; для остальных лет действует правило из таблицы выше. Уже полученные деньги записывайте ещё и в «Доходы» как «Дивиденды» — там они попадут в доходы по месяцам и налоги.</div>
+            <div className="ft-form-row wrap">
+              <Field label="Бумага">
+                <select data-testid="divs-stock" value={divSel} onChange={(e) => setDivStock(e.target.value)}>
+                  {stocks.map((h) => <option key={h.name} value={h.name}>{h.name}</option>)}
+                </select>
+              </Field>
+              <Field label="Дата выплаты"><input data-testid="divs-date" type="date" value={divForm.date} onChange={(e) => setDivForm({ ...divForm, date: e.target.value })} /></Field>
+              <Field label={`Сумма на 1 акцию${divSel ? ", " + curOf(divSel) : ""}`}><input data-testid="divs-amount" type="number" placeholder="0" value={divForm.amount} onChange={(e) => setDivForm({ ...divForm, amount: e.target.value })} /></Field>
+              <button data-testid="divs-add" className="ft-btn ft-btn-primary" onClick={() => { if (!divSel || !divForm.date || !(Number(divForm.amount) > 0)) return; addDividendPayment(divSel, divForm.date, divForm.amount); setDivForm({ date: "", amount: "" }); }}><Plus size={16} /> Добавить</button>
+            </div>
+            {(() => {
+              const entries = ((data.dividendDetails[divSel] || {}).payments || []).slice().sort((a, b) => (a.date < b.date ? -1 : 1));
+              if (!entries.length) return <div className="ft-muted-cell">{divSel ? "Для этой бумаги выплаты по датам не заданы." : ""}</div>;
+              const cur = curOf(divSel);
+              return (
+                <div className="ft-table-scroll">
+                  <table className="ft-table" data-testid="divs-table">
+                    <thead><tr><th>Дата</th><th className="num">На 1 акцию</th><th className="num">Акций на дату</th><th className="num">Сумма</th><th>Статус</th><th /></tr></thead>
+                    <tbody>
+                      {entries.map((p) => {
+                        const qty = qtyHeldAtDate(data.investTx, divSel, p.date);
+                        return (
+                          <tr key={p.date} data-testid="divs-row">
+                            <td>{p.date}</td>
+                            <td className="num">{fmtPrice(p.amountPerShare, cur)}</td>
+                            <td className="num">{qty > 0 ? qty.toLocaleString("ru-RU") : "—"}</td>
+                            <td className="num">{qty > 0 ? fmtCur(p.amountPerShare * qty, cur) : "—"}</td>
+                            <td className="ft-muted-cell">{p.date < today ? "выплачено" : "ожидается"}</td>
+                            <td><button className="ft-icon-btn" onClick={() => removeDividendPayment(divSel, p.date)}><Trash2 size={15} /></button></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
           </Card>
 
           {dividendGroups.length === 0 ? (
