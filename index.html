@@ -98,6 +98,7 @@ const DEFAULT_DATA = {
   moexUpdatedAt: null,
   archives: [],
   personalDebts: [],
+  cashTx: [],
   iisContributions: {},
   portfolioSnapshots: [],
   lastBackupAt: null,
@@ -117,6 +118,7 @@ const DEFAULT_DATA = {
     currencies: ["RUB", "USD", "EUR", "CNY"],
     fxRates: {},
     fxUpdatedAt: null,
+    cashTrackingFrom: null,
     theme: "ink",
   },
 };
@@ -204,6 +206,40 @@ function txFx(tx, rates) {
 }
 function txRub(tx, rates) {
   return Number(tx.qty || 0) * Number(tx.price || 0) * txFx(tx, rates);
+}
+function lastTxCurrency(investTx, name) {
+  let best = null;
+  investTx.forEach((tx) => { if (tx.name === name && (!best || tx.date >= best.date)) best = tx; });
+  return best ? (best.currency || "RUB") : "RUB";
+}
+function currencyRate(data, cur) {
+  if (!cur || cur === "RUB") return 1;
+  const listed = Number(((data.settings && data.settings.fxRates) || {})[cur]);
+  if (listed > 0) return listed;
+  let fx = 0;
+  data.investTx.forEach((tx) => { if ((tx.currency || "RUB") === cur && Number(tx.fxRate) > 0) fx = Number(tx.fxRate); });
+  return fx > 0 ? fx : 1;
+}
+function computeCash(data) {
+  const from = data.settings && data.settings.cashTrackingFrom;
+  if (!from) return { enabled: false, from: null, rows: [], totalRub: 0, missingRates: [] };
+  const bal = {};
+  const add = (acc, cur, v) => { const k = acc + "\u0001" + cur; bal[k] = (bal[k] || 0) + v; };
+  (data.cashTx || []).forEach((c) => add(c.account, c.currency || "RUB", Number(c.amount || 0)));
+  data.investTx.forEach((tx) => {
+    if (tx.date < from) return;
+    const sum = Number(tx.qty || 0) * Number(tx.price || 0);
+    add(tx.account, tx.currency || "RUB", tx.type === "Покупка" ? -sum : sum);
+  });
+  const rates = (data.settings && data.settings.fxRates) || {};
+  const rows = Object.entries(bal)
+    .map(([k, balance]) => {
+      const [account, currency] = k.split("\u0001");
+      return { account, currency, balance, rub: balance * currencyRate(data, currency), rateMissing: currency !== "RUB" && !(Number(rates[currency]) > 0) };
+    })
+    .filter((r) => Math.abs(r.balance) > 0.005)
+    .sort((a, b) => (a.account === b.account ? (a.currency < b.currency ? -1 : 1) : (a.account < b.account ? -1 : 1)));
+  return { enabled: true, from, rows, totalRub: rows.reduce((s, r) => s + r.rub, 0), missingRates: [...new Set(rows.filter((r) => r.rateMissing).map((r) => r.currency))] };
 }
 function nextId(arr) {
   return arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
@@ -322,6 +358,11 @@ function exportToExcel(data) {
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(debtRows), "Личные долги");
   const snapRows = [...data.portfolioSnapshots].sort((a, b) => (a.date < b.date ? -1 : 1)).map((x) => ({ "Дата": x.date, "Стоимость портфеля": x.value }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(snapRows), "История портфеля");
+
+  const cashState = computeCash(data);
+  const cashRows = (data.cashTx || []).slice().sort((a, b) => (a.date < b.date ? -1 : 1)).map((c) => ({ "Дата": c.date, "Счёт": c.account, "Валюта": c.currency, "Тип": c.type, "Сумма": c.amount, "Комментарий": c.comment || "" }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cashRows), "Деньги (операции)");
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cashState.rows.map((r) => ({ "Счёт": r.account, "Валюта": r.currency, "Остаток": r.balance, "≈ в рублях": r.rub }))), "Деньги (остатки)");
 
   XLSX.writeFile(wb, `Бюджет_${data.year}.xlsx`);
 }
@@ -453,7 +494,7 @@ const CLOUD_STATUS_LABEL = {
 };
 
 function isEmptyData(d) {
-  return !((d.incomeTx || []).length || (d.cardTx || []).length || (d.depositTx || []).length || (d.investTx || []).length || (d.personalDebts || []).length || (d.archives || []).length);
+  return !((d.incomeTx || []).length || (d.cardTx || []).length || (d.depositTx || []).length || (d.investTx || []).length || (d.personalDebts || []).length || (d.archives || []).length || (d.cashTx || []).length);
 }
 function randomId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(8))).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -1567,7 +1608,8 @@ function Dashboard({ data }) {
   const totalDebt = cardMatrix.reduce((s, c) => s + c.used, 0);
   const depositBal = depositTotals.length ? depositTotals[depositTotals.length - 1].balance : 0;
   const holdingsValue = holdings.reduce((s, h) => s + h.currentValue, 0);
-  const netWorth = depositBal + holdingsValue + totalDebt;
+  const cash = computeCash(data);
+  const netWorth = depositBal + holdingsValue + totalDebt + (cash.enabled ? cash.totalRub : 0);
 
   const hasIncome = data.incomeTx.length > 0;
   const hasAny = data.incomeTx.length || data.cardTx.length || data.depositTx.length || data.investTx.length;
@@ -1602,6 +1644,8 @@ function Dashboard({ data }) {
     return !bd || !bd.paymentsPerYear || !bd.nextPaymentDate || (!bd.floating && bd.couponAmount == null);
   });
   if (bondsNoParams.length) attentionItems.push({ title: "Не заданы условия купонов", text: `${bondsNoParams.map((h) => h.name).join(", ")} — заполните на вкладке «Выплаты», иначе их купоны не попадут в график.` });
+  const negCash = cash.rows.filter((r) => r.balance < 0);
+  if (negCash.length) attentionItems.push({ title: "Отрицательный остаток денег на счёте", text: `${negCash.map((r) => `${r.account} (${fmtCur(r.balance, r.currency)})`).join(", ")} — проверьте, внесены ли пополнения и начальный остаток (вкладка «Инвестиции» → «Деньги на брокерских счетах»).` });
   const missingRates = [...new Set(holdings.filter((h) => h.rateMissing).map((h) => h.currency))];
   if (missingRates.length) attentionItems.push({ title: "Не задан курс валюты", text: `${missingRates.join(", ")} — стоимость бумаг в этих валютах пересчитана неточно. Задайте курс в «Настройки → Валюты и курсы».` });
   const overdueCount = data.personalDebts.filter((d) => !d.settled && d.dueDate && d.dueDate < todayStr()).length;
@@ -1624,7 +1668,7 @@ function Dashboard({ data }) {
       .filter((date) => date <= in14Days)
       .forEach((date) => {
         const amount = couponPaymentAmount(bd, date, h.qty);
-        if (amount != null) upcomingPayments.push({ date, label: `Купон: ${data.tickers[h.name] || h.name}`, amount, tone: "positive" });
+        if (amount != null) upcomingPayments.push({ date, label: `Купон: ${data.tickers[h.name] || h.name}`, amount: amount * currencyRate(data, h.currency), tone: "positive" });
       });
   });
   holdings.filter((h) => h.assetType === "Акция" && h.qty > 0).forEach((h) => {
@@ -1633,7 +1677,7 @@ function Dashboard({ data }) {
     const interval = Math.round(12 / dd.paymentsPerYear);
     generateSchedule(dd.nextPaymentDate, interval, null, 4)
       .filter((date) => date <= in14Days)
-      .forEach((date) => upcomingPayments.push({ date, label: `Дивиденд: ${data.tickers[h.name] || h.name}`, amount: dd.amountPerShare * h.qty, tone: "positive" }));
+      .forEach((date) => upcomingPayments.push({ date, label: `Дивиденд: ${data.tickers[h.name] || h.name}`, amount: dd.amountPerShare * h.qty * currencyRate(data, h.currency), tone: "positive" }));
   });
 
   const upcomingEvents = [
@@ -1667,7 +1711,7 @@ function Dashboard({ data }) {
       </div>
 
       <Card className="ft-highlight">
-        <div className="ft-highlight-label">Чистая позиция (вклад + портфель − долги)</div>
+        <div className="ft-highlight-label">Чистая позиция (вклады + портфель{cash.enabled ? " + деньги на брокерских счетах" : ""} − долги)</div>
         <div className="ft-highlight-value">{fmt(netWorth)}</div>
       </Card>
 
@@ -2844,6 +2888,137 @@ function buildPortfolioRecommendations({ holdings, totalValue, totalCost, assetA
   return items.sort((a, b) => order[a.level] - order[b.level]);
 }
 
+function CashPanel({ data, update }) {
+  const cash = computeCash(data);
+  const accounts = data.settings.accounts;
+  const currencies = data.settings.currencies;
+  const [from, setFrom] = useState(todayStr());
+  const [form, setForm] = useState({ date: todayStr(), account: accounts[0] || "", currency: "RUB", type: "Пополнение", amount: "", toCurrency: "USD", toAmount: "", comment: "" });
+  const [showAll, setShowAll] = useState(false);
+
+  if (!cash.enabled) {
+    return (
+      <Card>
+        <div className="ft-card-title-row">
+          <div className="ft-card-title">Деньги на брокерских счетах</div>
+          <Wallet size={16} strokeWidth={1.75} className="ft-stat-icon" />
+        </div>
+        <div className="ft-help">Ведите остатки свободных денег по счетам и валютам: покупки бумаг уменьшают остаток, продажи увеличивают; пополнения, вывод, дивиденды и купоны, комиссии и конвертацию вы вносите вручную. Чтобы старые сделки не дали ложных минусов, укажите дату начала учёта и затем внесите начальные остатки.</div>
+        <div className="ft-form-row">
+          <Field label="Учитывать сделки с даты">
+            <input data-testid="cash-from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          </Field>
+          <button data-testid="cash-enable" className="ft-btn ft-btn-primary" onClick={() => update((d) => { d.settings.cashTrackingFrom = from || todayStr(); return d; })}>Включить учёт</button>
+        </div>
+      </Card>
+    );
+  }
+
+  const isConv = form.type === "Конвертация";
+  const addOp = () => {
+    const amount = Math.abs(Number(form.amount));
+    if (!(amount > 0)) return;
+    const base = { date: form.date, account: form.account, comment: form.comment.trim() };
+    if (isConv) {
+      const toAmount = Math.abs(Number(form.toAmount));
+      if (!(toAmount > 0) || form.toCurrency === form.currency) { alert("Для конвертации выберите другую валюту зачисления и укажите сумму зачисления."); return; }
+      const convId = randomId();
+      update((d) => {
+        d.cashTx = d.cashTx || [];
+        let id = nextId(d.cashTx);
+        d.cashTx.push({ id: id++, ...base, currency: form.currency, type: "Конвертация", amount: -amount, convId });
+        d.cashTx.push({ id: id++, ...base, currency: form.toCurrency, type: "Конвертация", amount: toAmount, convId });
+        return d;
+      });
+    } else {
+      const sign = form.type === "Вывод" || form.type === "Списание" ? -1 : 1;
+      update((d) => { d.cashTx = d.cashTx || []; d.cashTx.push({ id: nextId(d.cashTx), ...base, currency: form.currency, type: form.type, amount: sign * amount }); return d; });
+    }
+    setForm({ ...form, amount: "", toAmount: "", comment: "" });
+  };
+  const removeOp = (c) => update((d) => { d.cashTx = (d.cashTx || []).filter((x) => (c.convId ? x.convId !== c.convId : x.id !== c.id)); return d; });
+  const ops = [...(data.cashTx || [])].sort((a, b) => (a.date === b.date ? b.id - a.id : a.date < b.date ? 1 : -1));
+  const visible = showAll ? ops : ops.slice(0, 8);
+
+  return (
+    <Card>
+      <div className="ft-card-title-row">
+        <div className="ft-card-title">Деньги на брокерских счетах</div>
+        <button className="ft-icon-btn" onClick={() => update((d) => { d.settings.cashTrackingFrom = null; return d; })}>Отключить учёт</button>
+      </div>
+      <div className="ft-help">Сделки учитываются с {cash.from}. Покупки и продажи меняют остаток сами; всё остальное (начальный остаток, пополнения, дивиденды, комиссии, конвертацию) вносите ниже.</div>
+      {cash.rows.length === 0 ? <EmptyState text="Остатков пока нет — внесите начальный остаток." /> : (
+        <div className="ft-table-scroll">
+          <table className="ft-table" data-testid="cash-table">
+            <thead><tr><th>Счёт</th><th>Валюта</th><th className="num">Остаток</th><th className="num">≈ в рублях</th></tr></thead>
+            <tbody>
+              {cash.rows.map((r) => (
+                <tr key={r.account + r.currency}>
+                  <td>{r.account}</td>
+                  <td>{r.currency}</td>
+                  <td className={`num ${r.balance < 0 ? "negative" : ""}`}>{fmtCur(r.balance, r.currency)}</td>
+                  <td className="num">{fmt(r.rub)}{r.rateMissing && <div className="ft-overdue">нет курса</div>}</td>
+                </tr>
+              ))}
+              <tr className="ft-table-total"><td>Итого</td><td /><td /><td className="num">{fmt(cash.totalRub)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="ft-card-title" style={{ marginTop: 18 }}>Новая операция с деньгами</div>
+      <div className="ft-form-row wrap">
+        <Field label="Дата"><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></Field>
+        <Field label="Счёт">
+          <select data-testid="cash-account" value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })}>
+            {accounts.map((a) => <option key={a} value={a}>{a}</option>)}
+          </select>
+        </Field>
+        <Field label="Тип">
+          <select data-testid="cash-type" value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
+            {["Начальный остаток", "Пополнение", "Вывод", "Начисление", "Списание", "Конвертация"].map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </Field>
+        <Field label={isConv ? "Списать: валюта" : "Валюта"}>
+          <select data-testid="cash-currency" value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })}>
+            {currencies.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </Field>
+        <Field label={isConv ? "Списать: сумма" : "Сумма"}><input data-testid="cash-amount" type="number" placeholder="0" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></Field>
+        {isConv && (
+          <>
+            <Field label="Зачислить: валюта">
+              <select data-testid="cash-to-currency" value={form.toCurrency} onChange={(e) => setForm({ ...form, toCurrency: e.target.value })}>
+                {currencies.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </Field>
+            <Field label="Зачислить: сумма"><input data-testid="cash-to-amount" type="number" placeholder="0" value={form.toAmount} onChange={(e) => setForm({ ...form, toAmount: e.target.value })} /></Field>
+          </>
+        )}
+        <Field label="Комментарий"><input type="text" placeholder="необязательно" value={form.comment} onChange={(e) => setForm({ ...form, comment: e.target.value })} /></Field>
+        <button data-testid="cash-add" className="ft-btn ft-btn-primary" onClick={addOp}><Plus size={16} /> Добавить</button>
+      </div>
+      {ops.length > 0 && (
+        <div className="ft-table-scroll" style={{ marginTop: 14 }}>
+          <table className="ft-table">
+            <thead><tr><th>Дата</th><th>Счёт</th><th>Тип</th><th className="num">Сумма</th><th>Комментарий</th><th /></tr></thead>
+            <tbody>
+              {visible.map((c) => (
+                <tr key={c.id} data-testid="cash-op">
+                  <td>{c.date}</td><td>{c.account}</td><td>{c.type}</td>
+                  <td className={`num ${c.amount < 0 ? "negative" : "positive"}`}>{fmtCur(c.amount, c.currency)}</td>
+                  <td className="ft-muted-cell">{c.comment || "—"}</td>
+                  <td><button className="ft-icon-btn" onClick={() => removeOp(c)}><Trash2 size={15} /></button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {ops.length > 8 && <button className="ft-icon-btn" onClick={() => setShowAll((v) => !v)}>{showAll ? "Свернуть" : `Показать все (${ops.length})`}</button>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function InvestTab({ data, update, onRemove }) {
   const holdings = useHoldings(data);
   const { totals: incomeTotals, rows: incomeRows } = useIncomeMatrix(data);
@@ -3007,6 +3182,8 @@ function InvestTab({ data, update, onRemove }) {
         )}
       </div>
 
+      <CashPanel data={data} update={update} />
+
       <Card>
         <div className="ft-card-title">Цель по портфелю</div>
         <div className="ft-help">Задайте желаемую сумму портфеля — увидите прогресс на основе текущей рыночной стоимости бумаг.</div>
@@ -3169,6 +3346,48 @@ function InvestTab({ data, update, onRemove }) {
           </div>
         )}
       </Card>
+
+      <BulkImportBox
+        title="Массовый импорт сделок"
+        help="Одна сделка на строку: «Дата; Покупка/Продажа; Бумага; Количество; Цена; Валюта; Счёт; Тип бумаги; Комментарий». Обязательны первые 5 полей, остальные можно не писать. Разделитель — «;» или таб (запятую лучше не использовать: она может быть десятичной). Для валюты не в рублях в настройках должен быть задан курс — он запомнится как курс сделки. Тип бумаги нужен только для новой бумаги (по умолчанию — первый в списке)."
+        placeholder={"05.09.2026; Покупка; РЖД; 10; 986,88\\n05.09.2026; Покупка; Apple; 3; 195,5; USD; Т-банк; Акция"}
+        onParseLine={(parts) => {
+          if (parts.length < 5) return { error: "нужно минимум 5 полей: дата; Покупка/Продажа; бумага; количество; цена" };
+          const date = parseFlexibleDate(parts[0]);
+          if (!date) return { error: `не распознана дата "${parts[0]}"` };
+          const t = parts[1].toLowerCase();
+          const type = t.startsWith("пок") || t.startsWith("buy") ? "Покупка" : t.startsWith("прод") || t.startsWith("sell") ? "Продажа" : null;
+          if (!type) return { error: `тип — «Покупка» или «Продажа», а не "${parts[1]}"` };
+          const typed = parts[2].trim();
+          if (!typed) return { error: "не указана бумага" };
+          const known = knownNames.find((n) => n.toLowerCase() === typed.toLowerCase());
+          const name = known || typed;
+          const qty = parseFlexibleAmount(parts[3]);
+          const price = parseFlexibleAmount(parts[4]);
+          if (!(qty > 0)) return { error: `не распознано количество "${parts[3]}"` };
+          if (!(price > 0)) return { error: `не распознана цена "${parts[4]}"` };
+          const proto = [...data.investTx].filter((x) => x.name === name).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+          const curRaw = (parts[5] || "").trim().toUpperCase();
+          const currency = curRaw || (proto && proto.currency) || "RUB";
+          if (!data.settings.currencies.includes(currency)) return { error: `неизвестная валюта "${currency}" (доступны: ${data.settings.currencies.join(", ")})` };
+          const fxRate = currency === "RUB" ? undefined : Number((data.settings.fxRates || {})[currency]) || 0;
+          if (currency !== "RUB" && !(fxRate > 0)) return { error: `для валюты ${currency} не задан курс (Настройки → Валюты и курсы)` };
+          const accRaw = (parts[6] || "").trim();
+          const accMatch = data.settings.accounts.find((a) => a.toLowerCase() === accRaw.toLowerCase());
+          if (accRaw && !accMatch) return { error: `неизвестный счёт "${accRaw}" (доступны: ${data.settings.accounts.join(", ")})` };
+          const account = accMatch || (proto && data.settings.accounts.includes(proto.account) ? proto.account : data.settings.accounts[0] || "");
+          const atRaw = (parts[7] || "").trim();
+          const atMatch = data.settings.assetTypes.find((a) => a.toLowerCase() === atRaw.toLowerCase());
+          if (atRaw && !atMatch) return { error: `неизвестный тип бумаги "${atRaw}" (доступны: ${data.settings.assetTypes.join(", ")})` };
+          const assetType = (proto && proto.assetType) || atMatch || data.settings.assetTypes[0] || "";
+          return { item: { date, type, account, name, ticker: (proto && proto.ticker) || "", assetType, qty, price, currency, fxRate, comment: parts.slice(8).join(" ").trim() } };
+        }}
+        onCommit={(items) => update((d) => {
+          let id = nextId(d.investTx);
+          items.forEach((it) => { d.investTx.push({ id: id++, ...it }); });
+          return d;
+        })}
+      />
 
       <Card>
         <div className="ft-card-title-row">
@@ -3391,7 +3610,7 @@ function computeBondDuration(bd, qty) {
   return weightedTime / totalCF;
 }
 
-function CouponTicket({ code, date, amount, paid, unknown, onEdit }) {
+function CouponTicket({ code, date, amount, paid, unknown, onEdit, currency, rub }) {
   const dateLabel = parseLocalDate(date).toLocaleDateString("ru-RU", { day: "2-digit", month: "short", year: "numeric" });
   return (
     <div className={`ft-coupon ${paid ? "ft-coupon-paid" : ""} ${unknown ? "ft-coupon-unknown" : ""}`}>
@@ -3406,8 +3625,9 @@ function CouponTicket({ code, date, amount, paid, unknown, onEdit }) {
           onChange={(e) => onEdit(e.target.value)}
         />
       ) : (
-        <div className="ft-coupon-amount">{amount != null ? fmt(amount) : "?"}</div>
+        <div className="ft-coupon-amount">{amount != null ? fmtCur(amount, currency) : "?"}</div>
       )}
+      {currency && currency !== "RUB" && <div className="ft-coupon-date" data-testid="coupon-fx">сумма в {currency}{rub != null ? ` · ≈ ${fmt(rub)}` : ""}</div>}
       {paid && <div className="ft-coupon-paid-badge">Выплачено</div>}
     </div>
   );
@@ -3428,6 +3648,8 @@ function PaymentsTab({ data, update }) {
   // Include instruments that used to be held but were later sold, so coupons/dividends actually
   // received while they were held stay in this year's totals — их будущие выплаты не считаются,
   // так как qtyHeldAtDate для будущих дат вернёт 0 после полной продажи.
+  const curOf = (name) => lastTxCurrency(data.investTx, name);
+  const rateOf = (name) => currencyRate(data, curOf(name));
   const bondNames = Array.from(new Set([...bonds.map((h) => h.name), ...Object.keys(data.bondDetails)]));
   const stockNames = Array.from(new Set([...stocks.map((h) => h.name), ...Object.keys(data.dividendDetails)]));
 
@@ -3466,7 +3688,8 @@ function PaymentsTab({ data, update }) {
     dates.forEach((date) => {
       const qty = qtyHeldAtDate(data.investTx, name, date);
       if (qty <= 1e-9) return;
-      bondPayments.push({ date, code: data.tickers[name] || name, amount: couponPaymentAmount(bd, date, qty) });
+      const amount = couponPaymentAmount(bd, date, qty);
+      bondPayments.push({ date, code: data.tickers[name] || name, currency: curOf(name), amount, rub: amount == null ? null : amount * rateOf(name) });
     });
   });
 
@@ -3480,15 +3703,15 @@ function PaymentsTab({ data, update }) {
     dates.forEach((date) => {
       const qty = qtyHeldAtDate(data.investTx, name, date);
       if (qty <= 1e-9) return;
-      dividendPayments.push({ date, code: data.tickers[name] || name, amount: dd.amountPerShare * qty });
+      dividendPayments.push({ date, code: data.tickers[name] || name, currency: curOf(name), amount: dd.amountPerShare * qty, rub: dd.amountPerShare * qty * rateOf(name) });
     });
   });
 
   const currentYearCouponIncome = bondPayments
-    .filter((p) => p.date.slice(0, 4) === String(data.year) && p.amount != null)
-    .reduce((s, p) => s + p.amount, 0);
+    .filter((p) => p.date.slice(0, 4) === String(data.year) && p.rub != null)
+    .reduce((s, p) => s + p.rub, 0);
   const unknownCouponsCount = bondPayments.filter((p) => p.amount == null).length;
-  const remainingCoupons = bondPayments.reduce((s, p) => s + (p.amount || 0), 0);
+  const remainingCoupons = bondPayments.reduce((s, p) => s + (p.rub || 0), 0);
 
   const bondDurations = bonds
     .map((h) => ({ h, duration: computeBondDuration(data.bondDetails[h.name], h.qty) }))
@@ -3500,7 +3723,7 @@ function PaymentsTab({ data, update }) {
 
   const annualDividendIncome = stocks.reduce((s, h) => {
     const dd = data.dividendDetails[h.name];
-    return s + (dd?.amountPerShare && dd?.paymentsPerYear ? dd.amountPerShare * h.qty * dd.paymentsPerYear : 0);
+    return s + (dd?.amountPerShare && dd?.paymentsPerYear ? dd.amountPerShare * h.qty * dd.paymentsPerYear * currencyRate(data, h.currency) : 0);
   }, 0);
 
   const groupByMonth = (payments) => {
@@ -3534,7 +3757,8 @@ function PaymentsTab({ data, update }) {
       dates.forEach((date) => {
         const qty = qtyHeldAtDate(data.investTx, name, date);
         if (qty <= 1e-9) return;
-        couponsByYear[y].push({ name, code: data.tickers[name] || name, date, amount: couponPaymentAmount(bd, date, qty) });
+        const amount = couponPaymentAmount(bd, date, qty);
+        couponsByYear[y].push({ name, code: data.tickers[name] || name, date, currency: curOf(name), amount, rub: amount == null ? null : amount * rateOf(name) });
       });
     });
   });
@@ -3545,7 +3769,7 @@ function PaymentsTab({ data, update }) {
     const monthKey = `${data.year}-${String(mi + 1).padStart(2, "0")}`;
     const coupons = (couponsByYear[data.year] || [])
       .filter((c) => c.date.startsWith(monthKey))
-      .reduce((s, c) => s + (c.amount || 0), 0);
+      .reduce((s, c) => s + (c.rub || 0), 0);
     const dividends = stockNames.reduce((s, name) => {
       const dd = data.dividendDetails[name];
       if (!dd || !dd.amountPerShare || !dd.paymentsPerYear || !dd.nextPaymentDate) return s;
@@ -3553,7 +3777,7 @@ function PaymentsTab({ data, update }) {
       const dates = generateYearSchedule(dd.nextPaymentDate, interval, data.year, null).filter((d) => d.startsWith(monthKey));
       const monthTotal = dates.reduce((sum, d) => {
         const qty = qtyHeldAtDate(data.investTx, name, d);
-        return qty > 1e-9 ? sum + dd.amountPerShare * qty : sum;
+        return qty > 1e-9 ? sum + dd.amountPerShare * qty * rateOf(name) : sum;
       }, 0);
       return s + monthTotal;
     }, 0);
@@ -3624,16 +3848,16 @@ function PaymentsTab({ data, update }) {
 
           <Card>
             <div className="ft-card-title">Параметры облигаций</div>
-            <div className="ft-help">Номинал нужен только для расчёта дюрации. Для плавающего купона включите переключатель «Плавающий» — фиксированная ставка отключится, а сумму каждой будущей выплаты можно будет вписать прямо на купоне ниже по мере объявления ставки. Здесь показаны только бумаги, которые есть в портфеле сейчас; после полной продажи бумага уйдёт из этого списка, но уже полученные по ней купоны останутся в графике и статистике за прошедшие месяцы.</div>
+            <div className="ft-help">Суммы вводятся в валюте бумаги (она указана под названием), а в итогах и на графиках пересчитываются в рубли по текущему курсу. Номинал нужен только для расчёта дюрации. Для плавающего купона включите переключатель «Плавающий» — фиксированная ставка отключится, а сумму каждой будущей выплаты можно будет вписать прямо на купоне ниже по мере объявления ставки. Здесь показаны только бумаги, которые есть в портфеле сейчас; после полной продажи бумага уйдёт из этого списка, но уже полученные по ней купоны останутся в графике и статистике за прошедшие месяцы.</div>
             <div className="ft-table-scroll">
               <table className="ft-table">
-                <thead><tr><th>Бумага</th><th className="num">Купон, ₽/шт</th><th className="num">Выплат в год</th><th className="num">Номинал, ₽</th><th>След. выплата</th><th>Погашение</th><th>Плавающий</th></tr></thead>
+                <thead><tr><th>Бумага</th><th className="num">Купон за шт.</th><th className="num">Выплат в год</th><th className="num">Номинал</th><th>След. выплата</th><th>Погашение</th><th>Плавающий</th></tr></thead>
                 <tbody>
                   {bonds.map((h) => {
                     const bd = data.bondDetails[h.name] || {};
                     return (
                       <tr key={h.name}>
-                        <td>{h.name}<div className="ft-muted-cell">{data.tickers[h.name] || "—"}</div></td>
+                        <td>{h.name}<div className="ft-muted-cell">{data.tickers[h.name] || "—"} · суммы в {h.currency}</div></td>
                         <td className="num"><input className="ft-inline-input" type="number" value={bd.couponAmount ?? ""} placeholder="0" disabled={!!bd.floating} onChange={(e) => setBondField(h.name, "couponAmount", e.target.value)} /></td>
                         <td className="num"><input className="ft-inline-input" type="number" value={bd.paymentsPerYear ?? ""} placeholder="4" onChange={(e) => setBondField(h.name, "paymentsPerYear", e.target.value)} /></td>
                         <td className="num"><input className="ft-inline-input" type="number" value={bd.nominal ?? ""} placeholder="1000" onChange={(e) => setBondField(h.name, "nominal", e.target.value)} /></td>
@@ -3666,6 +3890,8 @@ function PaymentsTab({ data, update }) {
                         code={c.code}
                         date={c.date}
                         amount={c.amount}
+                        currency={c.currency}
+                        rub={c.rub}
                         paid={c.date < today}
                         unknown={c.amount == null}
                         onEdit={c.date < today ? null : (val) => setCouponOverride(c.name, c.date, val)}
@@ -3684,21 +3910,21 @@ function PaymentsTab({ data, update }) {
           <SectionTitle title="Дивиденды по акциям" />
           <div className="ft-grid-2">
             <StatCard label="Ожидаемый годовой дивидендный доход" value={fmt(annualDividendIncome)} icon={Calendar} />
-            <StatCard label="Выплат в ближайшие 12 месяцев" value={fmt(dividendPayments.reduce((s, p) => s + p.amount, 0))} icon={Calendar} />
+            <StatCard label="Выплат в ближайшие 12 месяцев" value={fmt(dividendPayments.reduce((s, p) => s + p.rub, 0))} icon={Calendar} />
           </div>
 
           <Card>
             <div className="ft-card-title">Параметры дивидендов</div>
-            <div className="ft-help">Внесите ожидаемый дивиденд на 1 акцию — на основе последних выплат компании или собственного прогноза.</div>
+            <div className="ft-help">Внесите ожидаемый дивиденд на 1 акцию в валюте бумаги — на основе последних выплат компании или собственного прогноза.</div>
             <div className="ft-table-scroll">
               <table className="ft-table">
-                <thead><tr><th>Бумага</th><th className="num">Дивиденд, ₽/акцию</th><th className="num">Выплат в год</th><th>След. выплата</th></tr></thead>
+                <thead><tr><th>Бумага</th><th className="num">Дивиденд на акцию</th><th className="num">Выплат в год</th><th>След. выплата</th></tr></thead>
                 <tbody>
                   {stocks.map((h) => {
                     const dd = data.dividendDetails[h.name] || {};
                     return (
                       <tr key={h.name}>
-                        <td>{h.name}<div className="ft-muted-cell">{data.tickers[h.name] || "—"}</div></td>
+                        <td>{h.name}<div className="ft-muted-cell">{data.tickers[h.name] || "—"} · суммы в {h.currency}</div></td>
                         <td className="num"><input className="ft-inline-input" type="number" value={dd.amountPerShare ?? ""} placeholder="0" onChange={(e) => setDividendField(h.name, "amountPerShare", e.target.value)} /></td>
                         <td className="num"><input className="ft-inline-input" type="number" value={dd.paymentsPerYear ?? ""} placeholder="1" onChange={(e) => setDividendField(h.name, "paymentsPerYear", e.target.value)} /></td>
                         <td><input className="ft-inline-input ft-inline-input-date" type="date" value={dd.nextPaymentDate ?? ""} onChange={(e) => setDividendField(h.name, "nextPaymentDate", e.target.value)} /></td>
@@ -3717,7 +3943,7 @@ function PaymentsTab({ data, update }) {
               <div className="ft-payments-month">{g.label}</div>
               <div className="ft-payments-row">
                 {g.items.map((p, i) => (
-                  <CouponTicket key={i} code={p.code} date={p.date} amount={p.amount} paid={p.date < today} unknown={false} />
+                  <CouponTicket key={i} code={p.code} date={p.date} amount={p.amount} currency={p.currency} rub={p.rub} paid={p.date < today} unknown={false} />
                 ))}
               </div>
             </div>
