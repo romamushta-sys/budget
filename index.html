@@ -43,7 +43,7 @@
 </script>
 <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
 <script type="text/babel" data-type="module" data-presets="react">
-import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef, Children } from "react";
 import * as XLSX from "xlsx";
 import {
   BarChart, Bar, LineChart, Line, AreaChart, Area, PieChart, Pie, ComposedChart,
@@ -59,7 +59,8 @@ import {
   Zap, RefreshCw, Layers, ShieldCheck, Calendar, BarChart3,
   Percent, ClipboardList, Bell, History, Scale, Tag,
   AlertTriangle,
-  Cloud
+  Cloud,
+  Info
 } from "lucide-react";
 
 /* ---------------------------------------------------------------------- */
@@ -256,6 +257,15 @@ function dividendDatesForYear(dd, year) {
   if (!(Number(dd.amountPerShare) > 0) || !dd.nextPaymentDate) return [];
   return generateYearSchedule(dd.nextPaymentDate, Math.round(12 / dividendFrequency(dd)), year, null)
     .map((date) => ({ date, amountPerShare: Number(dd.amountPerShare) }));
+}
+/* Автоснимок стоимости портфеля: добавить точку на сегодня или обновить автоматическую (ручные точки не трогаем). */
+function planAutoSnapshot(snapshots, today, value) {
+  if (!(value > 0)) return null;
+  const list = snapshots || [];
+  const cur = list.find((x) => x.date === today);
+  if (!cur) return [...list, { date: today, value, auto: true }];
+  if (cur.auto && Math.abs(value - cur.value) / Math.max(1, cur.value) > 0.001) return list.map((x) => (x.date === today ? { ...x, value } : x));
+  return null;
 }
 function nextId(arr) {
   return arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
@@ -931,13 +941,13 @@ function ConflictModal({ sync }) {
     <div className="ft-modal-overlay">
       <div className="ft-modal">
         <div className="ft-card-title">Данные изменились в двух местах</div>
-        <div className="ft-help">В облаке есть более новая версия (изменена {when}), а на этом устройстве остались неотправленные правки. Что оставить?</div>
+        <Help>В облаке есть более новая версия (изменена {when}), а на этом устройстве остались неотправленные правки. Что оставить?</Help>
         <div className="ft-modal-actions">
           <button data-testid="conflict-remote" className="ft-btn ft-btn-primary" onClick={() => sync.resolveConflict("remote")}>Взять версию из облака</button>
           <button data-testid="conflict-local" className="ft-btn" onClick={() => sync.resolveConflict("local")}>Оставить мою и перезаписать облако</button>
           <button className="ft-btn" onClick={() => sync.resolveConflict("later")}>Решить позже</button>
         </div>
-        <div className="ft-help">Если взять версию из облака, ваши правки можно вернуть кнопкой «Отменить изменение» (Ctrl+Z), пока страница не закрыта.</div>
+        <Help>Если взять версию из облака, ваши правки можно вернуть кнопкой «Отменить изменение» (Ctrl+Z), пока страница не закрыта.</Help>
       </div>
     </div>
   );
@@ -990,7 +1000,7 @@ function CloudToolsPanel({ sync }) {
       {note && <div className={`ft-import-msg ${note.ok ? "ok" : "error"}`} data-testid="tools-note">{note.text}</div>}
       {open === "history" && (
         <div>
-          <div className="ft-help">Здесь версии, которые были заменены более новыми. Обновляется само: последние 2 часа — все версии, дальше — по одной на день, хранится до 60 дней. Если нужная версия не расшифровывается — она сохранена под прежней парольной фразой.</div>
+          <Help>Здесь версии, которые были заменены более новыми. Обновляется само: последние 2 часа — все версии, дальше — по одной на день, хранится до 60 дней. Если нужная версия не расшифровывается — она сохранена под прежней парольной фразой.</Help>
           {busy && !list && <div className="ft-muted-cell">Загружаю…</div>}
           {list && list.length === 0 && <div className="ft-muted-cell">Пока нет сохранённых версий — они появятся после первых изменений.</div>}
           {list && list.slice(0, 40).map((h) => (
@@ -1003,7 +1013,7 @@ function CloudToolsPanel({ sync }) {
       )}
       {open === "phrase" && (
         <div>
-          <div className="ft-help">Данные в облаке будут перешифрованы новой фразой. Фразу на других устройствах придётся ввести заново, а история версий очистится (старые версии зашифрованы прежней фразой).</div>
+          <Help>Данные в облаке будут перешифрованы новой фразой. Фразу на других устройствах придётся ввести заново, а история версий очистится (старые версии зашифрованы прежней фразой).</Help>
           <div className="ft-form-row wrap">
             <Field label="Текущая фраза"><input data-testid="phrase-old" type="password" value={ph.oldPass} onChange={(e) => setPh({ ...ph, oldPass: e.target.value })} /></Field>
             <Field label="Новая фраза (от 8 символов)"><input data-testid="phrase-new" type="password" value={ph.newPass} onChange={(e) => setPh({ ...ph, newPass: e.target.value })} /></Field>
@@ -1038,7 +1048,7 @@ function CloudSyncCard({ sync }) {
         <div className="ft-card-title">Облачная синхронизация (Supabase)</div>
         <Cloud size={16} strokeWidth={1.75} className="ft-stat-icon" />
       </div>
-      <div className="ft-help">Данные шифруются парольной фразой прямо в вашем браузере: сервер хранит только шифротекст. Фразу нужно запомнить — без неё данные в облаке не восстановить (поэтому резервные JSON-копии по-прежнему нужны). Пошаговая настройка — в файле SUPABASE.md.</div>
+      <Help>Данные шифруются парольной фразой прямо в вашем браузере: сервер хранит только шифротекст. Фразу нужно запомнить — без неё данные в облаке не восстановить (поэтому резервные JSON-копии по-прежнему нужны). Пошаговая настройка — в файле SUPABASE.md.</Help>
       {sync.message && <div className={`ft-import-msg ${sync.messageKind === "error" ? "error" : "ok"}`} data-testid="cloud-message">{sync.message}</div>}
       {signed ? (
         <>
@@ -1083,6 +1093,43 @@ function CloudSyncCard({ sync }) {
     </Card>
   );
 }
+
+function useIsMobile() {
+  const query = "(max-width: 720px)";
+  const [mobile, setMobile] = useState(() => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia(query).matches);
+  useEffect(() => {
+    if (!window.matchMedia) return undefined;
+    const mq = window.matchMedia(query);
+    const handler = () => setMobile(mq.matches);
+    if (mq.addEventListener) mq.addEventListener("change", handler); else mq.addListener(handler);
+    handler();
+    return () => { if (mq.removeEventListener) mq.removeEventListener("change", handler); else mq.removeListener(handler); };
+  }, []);
+  return mobile;
+}
+
+/* Пояснение: на компьютере — обычный текст; на телефоне длинное сворачивается под кнопку «Пояснение». */
+function Help({ children }) {
+  const isMobile = useIsMobile();
+  const [open, setOpen] = useState(false);
+  const length = Children.toArray(children).reduce((n, c) => n + (typeof c === "string" ? c.length : 40), 0);
+  const long = length > 90;
+  if (!isMobile || !long) return <div className="ft-help">{children}</div>;
+  if (!open) return <button className="ft-help-toggle ft-help-collapsed" onClick={() => setOpen(true)}><Info size={13} /> Пояснение</button>;
+  return <div className="ft-help">{children} <button className="ft-help-toggle" onClick={() => setOpen(false)}>скрыть</button></div>;
+}
+
+/* Быстрый ввод: прокрутить к карточке «Нов…» на текущей вкладке и поставить курсор в первое поле для ввода. */
+function focusAddForm() {
+  const card = [...document.querySelectorAll(".ft-content .ft-card")].find((c) => /^Нов/.test((((c.querySelector(".ft-card-title") || {}).textContent) || "").trim()));
+  if (!card) return false;
+  card.scrollIntoView({ behavior: "smooth", block: "start" });
+  const field = card.querySelector("input[type=text]:not([disabled]), input[type=number]:not([disabled])");
+  if (field) setTimeout(() => field.focus({ preventScroll: true }), 350);
+  return true;
+}
+
+const QUICK_ADD_TABS = ["income", "cards", "deposit", "invest", "debts"];
 
 const NAV_GROUPS = [
   { id: "overview", label: "Обзор", items: ["dashboard", "analytics", "yearsummary"] },
@@ -1166,6 +1213,15 @@ function FinanceApp() {
   }, []);
   const sync = useCloudSync({ data, loaded, applyRemote, restoreLocal: (obj) => update(() => obj) });
 
+  /* -- автоматические снимки стоимости портфеля (мимо истории отмены; с облаком — только после синхронизации) -- */
+  useEffect(() => {
+    if (!loaded) return;
+    if (sync.meta && sync.meta.session && sync.status !== "synced") return;
+    const value = computeHoldings(data).filter((h) => h.qty > 0).reduce((sum, h) => sum + h.currentValue, 0);
+    const next = planAutoSnapshot(data.portfolioSnapshots, todayStr(), value);
+    if (next) setData((prev) => ({ ...prev, portfolioSnapshots: next }));
+  }, [loaded, data, sync.status, sync.meta]);
+
   /* -- keyboard shortcuts (по коду клавиши — работают и в русской раскладке) -- */
   useEffect(() => {
     const handler = (e) => {
@@ -1183,8 +1239,7 @@ function FinanceApp() {
         e.preventDefault();
         setSearchOpen(true);
       } else if (e.code === "KeyN") {
-        const firstField = document.querySelector(".ft-content .ft-form-row input, .ft-content .ft-form-row select");
-        if (firstField) { e.preventDefault(); firstField.focus(); }
+        if (focusAddForm()) e.preventDefault();
       }
     };
     window.addEventListener("keydown", handler);
@@ -1354,6 +1409,10 @@ function FinanceApp() {
           <span>{toast.text}</span>
           <button onClick={undoRemove}><Undo2 size={14} /> Отменить</button>
         </div>
+      )}
+
+      {QUICK_ADD_TABS.includes(tab) && (
+        <button className="ft-fab" data-testid="fab-add" aria-label="Добавить операцию" onClick={focusAddForm}><Plus size={24} strokeWidth={2.25} /></button>
       )}
 
       <ConflictModal sync={sync} />
@@ -1758,7 +1817,7 @@ function Dashboard({ data }) {
               </div>
             </div>
           </div>
-          <div className="ft-help">Условная оценка по вашим же цифрам, а не финансовая рекомендация. Подушка считается в среднемесячных доходах (расходы в приложении не ведутся), закредитованность — по лимитам карт, диверсификация — по доле крупнейшей позиции портфеля.</div>
+          <Help>Условная оценка по вашим же цифрам, а не финансовая рекомендация. Подушка считается в среднемесячных доходах (расходы в приложении не ведутся), закредитованность — по лимитам карт, диверсификация — по доле крупнейшей позиции портфеля.</Help>
         </Card>
       )}
 
@@ -1788,12 +1847,12 @@ function Dashboard({ data }) {
             <div className="ft-card-title">Темп выполнения годового плана дохода</div>
             <Gauge size={16} strokeWidth={1.75} className="ft-stat-icon" />
           </div>
-          <div className="ft-help">
+          <Help>
             Прошло {fmtPct(elapsedFraction)} года — ожидалось около {fmt(expectedByNow)}, по факту {fmt(totalIncome)}
             {pace != null && (pace >= 1
               ? <> — опережаете план на {fmtPct(pace - 1)}.</>
               : <> — отстаёте от плана на {fmtPct(1 - pace)}.</>)}
-          </div>
+          </Help>
           <ProgressBar value={pace} />
         </Card>
       )}
@@ -1849,7 +1908,7 @@ function Dashboard({ data }) {
       <div className="ft-grid-2">
         <Card>
           <div className="ft-card-title">Инвестиции: план и факт</div>
-          <div className="ft-help">План = сумма выбранных категорий дохода за месяц ÷ коэффициент (настраивается в «Настройки → Расчёт плана инвестиций»). Факт = сумма операций «Покупка» за месяц с вкладки «Инвестиции».</div>
+          <Help>План = сумма выбранных категорий дохода за месяц ÷ коэффициент (настраивается в «Настройки → Расчёт плана инвестиций»). Факт = сумма операций «Покупка» за месяц с вкладки «Инвестиции».</Help>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={planFact} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--grid)" vertical={false} />
@@ -1975,7 +2034,7 @@ function BulkImportBox({ title, placeholder, help, onParseLine, onCommit }) {
       </div>
       {open && (
         <>
-          <div className="ft-help">{help}</div>
+          <Help>{help}</Help>
           <textarea className="ft-bulk-textarea" rows={6} placeholder={placeholder} value={text} onChange={(e) => setText(e.target.value)} />
           <div className="ft-form-row" style={{ marginTop: 10 }}>
             <button className="ft-btn ft-btn-primary" onClick={runImport}><ClipboardList size={16} /> Разобрать и добавить</button>
@@ -2096,7 +2155,7 @@ function IncomeTab({ data, update, onRemove }) {
 
       <Card>
         <div className="ft-card-title">Распределение по месяцам</div>
-        <div className="ft-help">{(data.settings.incomeCutoffDay ?? 10) > 1 ? `Поступления с 1-го по ${(data.settings.incomeCutoffDay ?? 10) - 1}-е число включительно засчитываются в предыдущий отчётный месяц (меняется в «Настройки → Отчётный месяц доходов»).` : "Перенос отключён: доход относится к месяцу даты поступления."}</div>
+        <Help>{(data.settings.incomeCutoffDay ?? 10) > 1 ? `Поступления с 1-го по ${(data.settings.incomeCutoffDay ?? 10) - 1}-е число включительно засчитываются в предыдущий отчётный месяц (меняется в «Настройки → Отчётный месяц доходов»).` : "Перенос отключён: доход относится к месяцу даты поступления."}</Help>
         <div className="ft-table-scroll">
           <table className="ft-table ft-table-dense">
             <thead>
@@ -2222,7 +2281,7 @@ function CardPayoffCalculator({ cards }) {
         <div className="ft-card-title">Калькулятор погашения долга</div>
         <Calculator size={15} strokeWidth={1.75} className="ft-stat-icon" />
       </div>
-      <div className="ft-help">Прикидка: сколько месяцев уйдёт на закрытие долга и сколько вы переплатите на процентах при фиксированном ежемесячном платеже. Не учитывает новые траты по карте и возможные льготные периоды.</div>
+      <Help>Прикидка: сколько месяцев уйдёт на закрытие долга и сколько вы переплатите на процентах при фиксированном ежемесячном платеже. Не учитывает новые траты по карте и возможные льготные периоды.</Help>
       <div className="ft-form-row">
         {withDebt.length > 1 && (
           <Field label="Карта">
@@ -2363,7 +2422,7 @@ function CardsTab({ data, update, onRemove }) {
 
       <Card>
         <div className="ft-card-title">Новая операция по карте</div>
-        <div className="ft-help">Траты вводите отрицательным числом, возвраты/погашения — положительным.</div>
+        <Help>Траты вводите отрицательным числом, возвраты/погашения — положительным.</Help>
         <div className="ft-form-row">
           <Field label="Дата">
             <input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} />
@@ -2441,7 +2500,7 @@ function CardsTab({ data, update, onRemove }) {
 
       <Card>
         <div className="ft-card-title">Баланс по месяцам</div>
-        <div className="ft-help">Операция относится к тому месяцу, в котором она фактически произошла (по дате операции) — и для трат, и для погашений, без переноса на другой месяц.</div>
+        <Help>Операция относится к тому месяцу, в котором она фактически произошла (по дате операции) — и для трат, и для погашений, без переноса на другой месяц.</Help>
         <div className="ft-table-scroll">
           <table className="ft-table ft-table-dense">
             <thead>
@@ -2778,7 +2837,7 @@ function DepositCalculator({ accounts }) {
         <div className="ft-card-title">Калькулятор процентов</div>
         <Calculator size={15} strokeWidth={1.75} className="ft-stat-icon" />
       </div>
-      <div className="ft-help">Прикидка остатка по вкладу при заданной ставке и ежемесячном пополнении. Проценты начисляются ежемесячно на остаток — приблизительный расчёт, не учитывает капитализацию/налоги вашего конкретного банка.</div>
+      <Help>Прикидка остатка по вкладу при заданной ставке и ежемесячном пополнении. Проценты начисляются ежемесячно на остаток — приблизительный расчёт, не учитывает капитализацию/налоги вашего конкретного банка.</Help>
       <div className="ft-form-row">
         <Field label="Начальная сумма">
           <input type="number" value={amount} onChange={(e) => setAmount(e.target.value)} />
@@ -2922,7 +2981,7 @@ function CashPanel({ data, update }) {
           <div className="ft-card-title">Деньги на брокерских счетах</div>
           <Wallet size={16} strokeWidth={1.75} className="ft-stat-icon" />
         </div>
-        <div className="ft-help">Ведите остатки свободных денег по счетам и валютам: покупки бумаг уменьшают остаток, продажи увеличивают; пополнения, вывод, дивиденды и купоны, комиссии и конвертацию вы вносите вручную. Чтобы старые сделки не дали ложных минусов, укажите дату начала учёта и затем внесите начальные остатки.</div>
+        <Help>Ведите остатки свободных денег по счетам и валютам: покупки бумаг уменьшают остаток, продажи увеличивают; пополнения, вывод, дивиденды и купоны, комиссии и конвертацию вы вносите вручную. Чтобы старые сделки не дали ложных минусов, укажите дату начала учёта и затем внесите начальные остатки.</Help>
         <div className="ft-form-row">
           <Field label="Учитывать сделки с даты">
             <input data-testid="cash-from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -2965,7 +3024,7 @@ function CashPanel({ data, update }) {
         <div className="ft-card-title">Деньги на брокерских счетах</div>
         <button className="ft-icon-btn" onClick={() => update((d) => { d.settings.cashTrackingFrom = null; return d; })}>Отключить учёт</button>
       </div>
-      <div className="ft-help">Сделки учитываются с {cash.from}. Покупки и продажи меняют остаток сами; всё остальное (начальный остаток, пополнения, дивиденды, комиссии, конвертацию) вносите ниже.</div>
+      <Help>Сделки учитываются с {cash.from}. Покупки и продажи меняют остаток сами; всё остальное (начальный остаток, пополнения, дивиденды, комиссии, конвертацию) вносите ниже.</Help>
       {cash.rows.length === 0 ? <EmptyState text="Остатков пока нет — внесите начальный остаток." /> : (
         <div className="ft-table-scroll">
           <table className="ft-table" data-testid="cash-table">
@@ -3183,7 +3242,7 @@ function InvestTab({ data, update, onRemove }) {
   const addSnapshot = () => update((d) => {
     const today = todayStr();
     const idx = d.portfolioSnapshots.findIndex((s) => s.date === today);
-    if (idx >= 0) d.portfolioSnapshots[idx].value = totalValue;
+    if (idx >= 0) d.portfolioSnapshots[idx] = { date: today, value: totalValue };
     else d.portfolioSnapshots.push({ date: today, value: totalValue });
     return d;
   });
@@ -3205,7 +3264,7 @@ function InvestTab({ data, update, onRemove }) {
 
       <Card>
         <div className="ft-card-title">Цель по портфелю</div>
-        <div className="ft-help">Задайте желаемую сумму портфеля — увидите прогресс на основе текущей рыночной стоимости бумаг.</div>
+        <Help>Задайте желаемую сумму портфеля — увидите прогресс на основе текущей рыночной стоимости бумаг.</Help>
         <div className="ft-form-row">
           <Field label="Целевая сумма">
             <input type="number" placeholder="0" value={data.settings.investGoal || ""} onChange={(e) => setInvestGoal(e.target.value)} />
@@ -3282,9 +3341,9 @@ function InvestTab({ data, update, onRemove }) {
               {showRecommendations ? "Свернуть" : "Показать"}
             </button>
           </div>
-          <div className="ft-help">
+          <Help>
             Автоматические наблюдения по вашим же данным — не индивидуальная финансовая рекомендация и не совет от финансового консультанта, решения принимайте сами.
-          </div>
+          </Help>
           {showRecommendations && (
             <div className="ft-reco-menu">
               {recommendations.map((r, i) => (
@@ -3307,7 +3366,7 @@ function InvestTab({ data, update, onRemove }) {
             <div className="ft-card-title">Калькулятор ребалансировки</div>
             <Scale size={16} strokeWidth={1.75} className="ft-stat-icon" />
           </div>
-          <div className="ft-help">Сколько докупить или продать по каждому типу бумаг, чтобы прийти к целевым долям из настроек, при текущей общей стоимости портфеля.</div>
+          <Help>Сколько докупить или продать по каждому типу бумаг, чтобы прийти к целевым долям из настроек, при текущей общей стоимости портфеля.</Help>
           <div className="ft-table-scroll">
             <table className="ft-table">
               <thead><tr><th>Тип</th><th className="num">Факт</th><th className="num">Цель</th><th className="num">Целевая сумма</th><th className="num">Действие</th></tr></thead>
@@ -3334,9 +3393,9 @@ function InvestTab({ data, update, onRemove }) {
           <div className="ft-card-title">История стоимости портфеля</div>
           <button className="ft-btn" onClick={addSnapshot}><History size={14} /> Зафиксировать сегодняшнюю стоимость</button>
         </div>
-        <div className="ft-help">Ручной лог: нажимайте кнопку время от времени (например, раз в месяц), чтобы накопить историю и увидеть настоящий график роста портфеля, а не только текущий срез.</div>
+        <Help>Приложение само записывает стоимость портфеля раз в день — при первом открытии — и обновляет сегодняшнюю точку, когда меняются цены или курсы. Кнопка фиксирует сегодняшнюю точку вручную (такую точку автоматика уже не меняет).</Help>
         {sortedSnapshots.length < 2 ? (
-          <EmptyState text="Пока меньше двух точек — зафиксируйте стоимость ещё раз позже, чтобы построился график." />
+          <EmptyState text="Пока меньше двух точек. Приложение записывает их само, раз в день при открытии, — график появится, когда накопится вторая точка." />
         ) : (
           <ResponsiveContainer width="100%" height={220}>
             <LineChart data={sortedSnapshots} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
@@ -3355,7 +3414,7 @@ function InvestTab({ data, update, onRemove }) {
               <tbody>
                 {[...sortedSnapshots].reverse().map((s) => (
                   <tr key={s.date}>
-                    <td>{s.date}</td>
+                    <td>{s.date}{s.auto ? <span className="ft-muted-cell"> · авто</span> : null}</td>
                     <td className="num">{fmt(s.value)}</td>
                     <td><button className="ft-icon-btn" onClick={() => removeSnapshot(s.date)}><Trash2 size={15} /></button></td>
                   </tr>
@@ -3418,12 +3477,12 @@ function InvestTab({ data, update, onRemove }) {
           )}
         </div>
         {data.moexUpdatedAt && (
-          <div className="ft-help">Цены с MOEX обновлены: {new Date(data.moexUpdatedAt).toLocaleString("ru-RU")}</div>
+          <Help>Цены с MOEX обновлены: {new Date(data.moexUpdatedAt).toLocaleString("ru-RU")}</Help>
         )}
         {stocksWithoutTicker.length > 0 && (
-          <div className="ft-help">
+          <Help>
             Укажите тикер MOEX в колонке «Тикер» ниже для: {stocksWithoutTicker.map((h) => h.name).join(", ")} — тогда появится кнопка автообновления цен.
-          </div>
+          </Help>
         )}
         {holdings.some((h) => h.rateMissing) && (
           <div className="ft-help ft-overdue">Не задан курс для: {[...new Set(holdings.filter((h) => h.rateMissing).map((h) => h.currency))].join(", ")} — стоимость в рублях посчитана по курсу последней сделки. Задайте курсы в «Настройки → Валюты и курсы».</div>
@@ -3825,7 +3884,7 @@ function PaymentsTab({ data, update }) {
   return (
     <div className="ft-stack">
       <SectionTitle eyebrow="Прогноз" title="Выплаты" />
-      <div className="ft-help">Купонные и дивидендные выплаты по бумагам в портфеле — рассчитываются по данным, которые вы вносите ниже вручную (сумма выплаты, периодичность, ближайшая дата). Сумма каждой выплаты учитывает, сколько бумаг у вас было в наличии именно на эту дату — если часть или все бумаги были проданы, более поздние выплаты уменьшатся или перестанут начисляться автоматически, а уже полученные до продажи никуда не пропадут из статистики за год. Это прогноз на основе введённых условий, а не гарантированные суммы — эмитент может изменить размер, отменить выплату, а по плавающему купону размер до объявления неизвестен.</div>
+      <Help>Купонные и дивидендные выплаты по бумагам в портфеле — рассчитываются по данным, которые вы вносите ниже вручную (сумма выплаты, периодичность, ближайшая дата). Сумма каждой выплаты учитывает, сколько бумаг у вас было в наличии именно на эту дату — если часть или все бумаги были проданы, более поздние выплаты уменьшатся или перестанут начисляться автоматически, а уже полученные до продажи никуда не пропадут из статистики за год. Это прогноз на основе введённых условий, а не гарантированные суммы — эмитент может изменить размер, отменить выплату, а по плавающему купону размер до объявления неизвестен.</Help>
 
       {hasChartData && (
         <div className="ft-grid-2">
@@ -3880,7 +3939,7 @@ function PaymentsTab({ data, update }) {
 
           <Card>
             <div className="ft-card-title">Параметры облигаций</div>
-            <div className="ft-help">Суммы вводятся в валюте бумаги (она указана под названием), а в итогах и на графиках пересчитываются в рубли по текущему курсу. Номинал нужен только для расчёта дюрации. Для плавающего купона включите переключатель «Плавающий» — фиксированная ставка отключится, а сумму каждой будущей выплаты можно будет вписать прямо на купоне ниже по мере объявления ставки. Здесь показаны только бумаги, которые есть в портфеле сейчас; после полной продажи бумага уйдёт из этого списка, но уже полученные по ней купоны останутся в графике и статистике за прошедшие месяцы.</div>
+            <Help>Суммы вводятся в валюте бумаги (она указана под названием), а в итогах и на графиках пересчитываются в рубли по текущему курсу. Номинал нужен только для расчёта дюрации. Для плавающего купона включите переключатель «Плавающий» — фиксированная ставка отключится, а сумму каждой будущей выплаты можно будет вписать прямо на купоне ниже по мере объявления ставки. Здесь показаны только бумаги, которые есть в портфеле сейчас; после полной продажи бумага уйдёт из этого списка, но уже полученные по ней купоны останутся в графике и статистике за прошедшие месяцы.</Help>
             <div className="ft-table-scroll">
               <table className="ft-table">
                 <thead><tr><th>Бумага</th><th className="num">Купон за шт.</th><th className="num">Выплат в год</th><th className="num">Номинал</th><th>След. выплата</th><th>Погашение</th><th>Плавающий</th></tr></thead>
@@ -3909,7 +3968,7 @@ function PaymentsTab({ data, update }) {
           ) : (
             <Card>
               <div className="ft-card-title">График купонов по годам</div>
-              <div className="ft-help">Салатовым отмечены уже прошедшие (выплаченные) купоны. «?» — плавающий купон, ставка по которому ещё не объявлена; впишите сумму, когда она станет известна.</div>
+              <Help>Салатовым отмечены уже прошедшие (выплаченные) купоны. «?» — плавающий купон, ставка по которому ещё не объявлена; впишите сумму, когда она станет известна.</Help>
               <div className="ft-coupon-years">
                 {yearsRange.map((y) => (
                   <div className="ft-coupon-year-col" key={y}>
@@ -3947,7 +4006,7 @@ function PaymentsTab({ data, update }) {
 
           <Card>
             <div className="ft-card-title">Параметры дивидендов</div>
-            <div className="ft-help">Внесите ожидаемый дивиденд на 1 акцию в валюте бумаги — на основе последних выплат компании или собственного прогноза. Если «Выплат в год» не указано, считается одна выплата в год. Если выплаты нерегулярные (разные даты и суммы) — задайте их по датам в блоке «График дивидендов по датам» ниже.</div>
+            <Help>Внесите ожидаемый дивиденд на 1 акцию в валюте бумаги — на основе последних выплат компании или собственного прогноза. Если «Выплат в год» не указано, считается одна выплата в год. Если выплаты нерегулярные (разные даты и суммы) — задайте их по датам в блоке «График дивидендов по датам» ниже.</Help>
             {(() => {
               const partial = stocks.filter((h) => {
                 const dd = data.dividendDetails[h.name] || {};
@@ -3977,7 +4036,7 @@ function PaymentsTab({ data, update }) {
 
           <Card>
             <div className="ft-card-title">График дивидендов по датам</div>
-            <div className="ft-help">Если выплаты нерегулярные — например, 4 раза в год с разными датами и суммами, — внесите каждую выплату отдельно: дату и сумму на 1 акцию. Для года, в котором есть хотя бы одна такая выплата, считаются только они; для остальных лет действует правило из таблицы выше. Уже полученные деньги записывайте ещё и в «Доходы» как «Дивиденды» — там они попадут в доходы по месяцам и налоги.</div>
+            <Help>Если выплаты нерегулярные — например, 4 раза в год с разными датами и суммами, — внесите каждую выплату отдельно: дату и сумму на 1 акцию. Для года, в котором есть хотя бы одна такая выплата, считаются только они; для остальных лет действует правило из таблицы выше. Уже полученные деньги записывайте ещё и в «Доходы» как «Дивиденды» — там они попадут в доходы по месяцам и налоги.</Help>
             <div className="ft-form-row wrap">
               <Field label="Бумага">
                 <select data-testid="divs-stock" value={divSel} onChange={(e) => setDivStock(e.target.value)}>
@@ -4070,7 +4129,7 @@ function StockAnalysisTab({ data, update }) {
   return (
     <div className="ft-stack">
       <SectionTitle eyebrow="Оценка компаний" title="Анализ акций" />
-      <div className="ft-help">Оценка компаний по ключевым критериям метода Уоррена Баффета — данные вносятся вручную (например, с сайтов раскрытия отчётности или скринеров). Это не инвестиционная рекомендация, а инструмент для собственного анализа.</div>
+      <Help>Оценка компаний по ключевым критериям метода Уоррена Баффета — данные вносятся вручную (например, с сайтов раскрытия отчётности или скринеров). Это не инвестиционная рекомендация, а инструмент для собственного анализа.</Help>
 
       {stocks.length === 0 ? (
         <EmptyState text="В портфеле пока нет акций — добавьте их на вкладке «Инвестиции»." />
@@ -4170,7 +4229,7 @@ function TaxesTab({ data, update }) {
   return (
     <div className="ft-stack">
       <SectionTitle eyebrow="НДФЛ · оценка" title="Налоги" />
-      <div className="ft-help">Оценочный расчёт на основе сумм дивидендов/купонов за {data.year} год и взноса на ИИС — не является налоговой консультацией и не заменяет справку 2-НДФЛ от брокера или расчёт в личном кабинете ФНС. Уточняйте точные суммы там.</div>
+      <Help>Оценочный расчёт на основе сумм дивидендов/купонов за {data.year} год и взноса на ИИС — не является налоговой консультацией и не заменяет справку 2-НДФЛ от брокера или расчёт в личном кабинете ФНС. Уточняйте точные суммы там.</Help>
 
       <div className="ft-grid-3">
         <StatCard label="Начислено дивидендов и купонов (до налога)" value={fmt(totalGross)} icon={Percent} />
@@ -4209,7 +4268,7 @@ function TaxesTab({ data, update }) {
 
       <Card>
         <div className="ft-card-title">Вычет по ИИС (тип А)</div>
-        <div className="ft-help">Вычет — 13% от суммы взноса на ИИС за год, но взнос учитывается не более чем на 400 000 ₽ (то есть максимум 52 000 ₽ к возврату). Нужен официальный доход, с которого в этом же году удержан НДФЛ — вычет оформляется отдельно через ФНС, это не автоматический возврат.</div>
+        <Help>Вычет — 13% от суммы взноса на ИИС за год, но взнос учитывается не более чем на 400 000 ₽ (то есть максимум 52 000 ₽ к возврату). Нужен официальный доход, с которого в этом же году удержан НДФЛ — вычет оформляется отдельно через ФНС, это не автоматический возврат.</Help>
         <div className="ft-form-row">
           <Field label={`Взнос на ИИС за ${data.year} год`}>
             <input type="number" value={iisContribution || ""} placeholder="0" onChange={(e) => setIisContribution(e.target.value)} />
@@ -4675,20 +4734,20 @@ function YearSummaryTab({ data, update, setYear }) {
               <Bar dataKey={String(data.year)} fill="var(--accent)" radius={[3, 3, 0, 0]} />
             </BarChart>
           </ResponsiveContainer>
-          <div className="ft-help">
+          <Help>
             Доход за {data.year} год: {fmt(totals.total)} ({totals.total >= prevTotals.total ? "+" : ""}{fmtPct(prevTotals.total ? (totals.total - prevTotals.total) / prevTotals.total : 0)} к {data.year - 1}-му).
             Инвестиции факт: {fmt(totalInvestFact)} ({totalInvestFact >= prevInvestFact ? "+" : ""}{fmtPct(prevInvestFact ? (totalInvestFact - prevInvestFact) / prevInvestFact : 0)}).
-          </div>
+          </Help>
         </Card>
       )}
 
       <Card className="ft-print-hide">
         <div className="ft-card-title">Фиксация итогов</div>
-        <div className="ft-help">
+        <Help>
           {archived
             ? "Итоги этого года зафиксированы — карточки выше показывают снимок на момент фиксации и не меняются, даже если вы позже отредактируете операции этого года. Если что-то поправили и хотите обновить снимок — нажмите «Обновить фиксацию»."
             : "Зафиксируйте итоги года, чтобы сохранить снимок текущих цифр отдельно — он останется в истории ниже, даже если данные потом изменятся. Затем можно переходить к следующему году: вводить операции с новыми датами и переключать год стрелками в шапке слева."}
-        </div>
+        </Help>
         <div className="ft-form-row">
           <button className="ft-btn ft-btn-primary" onClick={fixYear}>
             <Lock size={16} /> {archived ? "Обновить фиксацию" : "Зафиксировать итоги года"}
@@ -4826,7 +4885,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Отчётный месяц доходов</div>
-        <div className="ft-help">Доходы, поступившие до этого числа месяца (не включая его), относятся к предыдущему месяцу — например, зарплата за прошлый месяц, выплаченная 5-го. Поставьте 1, чтобы отключить перенос.</div>
+        <Help>Доходы, поступившие до этого числа месяца (не включая его), относятся к предыдущему месяцу — например, зарплата за прошлый месяц, выплаченная 5-го. Поставьте 1, чтобы отключить перенос.</Help>
         <div className="ft-form-row">
           <Field label="Число месяца">
             <input type="number" min="1" max="28" value={s.incomeCutoffDay ?? 10} onChange={(e) => update((d) => { d.settings.incomeCutoffDay = Math.max(1, Math.min(28, Number(e.target.value) || 1)); return d; })} />
@@ -4836,7 +4895,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Оформление</div>
-        <div className="ft-help">Тема применяется сразу и сохраняется вместе с остальными данными.</div>
+        <Help>Тема применяется сразу и сохраняется вместе с остальными данными.</Help>
         <div className="ft-theme-options">
           {THEMES.map((t) => (
             <button key={t.id} className={`ft-theme-option ${s.theme === t.id ? "active" : ""}`} onClick={() => setTheme(t.id)}>
@@ -4851,7 +4910,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Локальная база данных</div>
-        <div className="ft-help">Все операции хранятся локально в этом приложении и сохраняются автоматически при каждом изменении — открывать заново ничего не нужно. Ниже — экспорт данных и резервное копирование.</div>
+        <Help>Все операции хранятся локально в этом приложении и сохраняются автоматически при каждом изменении — открывать заново ничего не нужно. Ниже — экспорт данных и резервное копирование.</Help>
         {(() => {
           const daysSince = data.lastBackupAt ? Math.floor((Date.now() - new Date(data.lastBackupAt).getTime()) / 86400000) : null;
           const stale = daysSince == null || daysSince > 30;
@@ -4895,7 +4954,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Расчёт плана инвестиций</div>
-        <div className="ft-help">План на месяц = сумма выбранных категорий дохода за месяц, делённая на коэффициент.</div>
+        <Help>План на месяц = сумма выбранных категорий дохода за месяц, делённая на коэффициент.</Help>
         <div className="ft-form-row">
           <Field label="Коэффициент деления">
             <input type="number" value={s.investPlanDivisor} onChange={(e) => setDivisor(e.target.value)} />
@@ -4933,7 +4992,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Валюты и курсы</div>
-        <div className="ft-help">Операции по бумагам можно вводить в любой из этих валют. Курс (рублей за 1 единицу) нужен, чтобы пересчитать стоимость портфеля в рубли. В самой операции курс на дату сделки запоминается отдельно — поэтому в отклонении виден и эффект изменения курса.</div>
+        <Help>Операции по бумагам можно вводить в любой из этих валют. Курс (рублей за 1 единицу) нужен, чтобы пересчитать стоимость портфеля в рубли. В самой операции курс на дату сделки запоминается отдельно — поэтому в отклонении виден и эффект изменения курса.</Help>
         <TagList items={s.currencies || []} onAdd={(v) => addType("currencies")(v.trim().toUpperCase())} onRemove={(v) => { if (v !== "RUB") removeType("currencies")(v); }} placeholder="Код валюты, например HKD" />
         <div className="ft-table-scroll">
           <table className="ft-table">
@@ -4957,7 +5016,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Целевое распределение портфеля</div>
-        <div className="ft-help">Необязательно: задайте желаемую долю (%) каждого типа бумаг. Если заполнено, на вкладке «Инвестиции» появятся рекомендации при заметном отклонении факта от цели.</div>
+        <Help>Необязательно: задайте желаемую долю (%) каждого типа бумаг. Если заполнено, на вкладке «Инвестиции» появятся рекомендации при заметном отклонении факта от цели.</Help>
         <div className="ft-table-scroll">
           <table className="ft-table">
             <thead><tr><th>Тип бумаги</th><th className="num">Целевая доля, %</th></tr></thead>
@@ -4988,7 +5047,7 @@ function SettingsTab({ data, update, sync }) {
 
       <Card>
         <div className="ft-card-title">Сброс данных</div>
-        <div className="ft-help">Полностью очистить все операции и вернуть настройки по умолчанию. Это действие необратимо.</div>
+        <Help>Полностью очистить все операции и вернуть настройки по умолчанию. Это действие необратимо.</Help>
         <button
           className="ft-btn ft-btn-danger"
           onClick={() => { if (confirm("Удалить все данные бюджета без возможности восстановления?")) update(() => structuredClone(DEFAULT_DATA)); }}
@@ -5223,6 +5282,17 @@ function Style() {
       .ft-cloud-line.dirty, .ft-cloud-line.offline, .ft-cloud-line.syncing { color: var(--accent); }
       .ft-cloud-line.conflict, .ft-cloud-line.auth, .ft-cloud-line.badpass, .ft-cloud-line.error, .ft-cloud-line.needpass { color: var(--negative); }
       .ft-btn { max-width: 100%; }
+      .ft-fab { display: none; }
+      @media (max-width: 720px) {
+        .ft-fab {
+          display: flex; align-items: center; justify-content: center; position: fixed; z-index: 25;
+          right: 16px; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); width: 54px; height: 54px; border-radius: 50%;
+          background: var(--accent); color: #10151a; border: none; box-shadow: 0 6px 18px rgba(0,0,0,0.45); cursor: pointer;
+        }
+        .ft-root .ft-main .ft-content { padding-bottom: 96px; }
+      }
+      .ft-help-toggle { display: inline-flex; align-items: center; gap: 6px; background: none; border: none; color: var(--accent); font-size: 12.5px; padding: 2px 0; cursor: pointer; font-family: inherit; }
+      .ft-help-collapsed { margin-bottom: 10px; }
       .ft-field input, .ft-field select { min-width: 0; max-width: 100%; }
       @media (max-width: 720px) {
         .ft-card-title-row > .ft-btn { flex: 1 1 100%; justify-content: center; white-space: normal; text-align: center; }
